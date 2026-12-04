@@ -26,6 +26,19 @@ $(document).ready(function() {
 	var activePlayerName;
 	var curQuestionId = '';
 	var disputeWindowOpen = false;
+	/* Fair buzzing: reaction time is measured on this phone from when the buzzers opened. */
+	var buzzerOpenedAtClient = 0;
+	var buzzLockoutUntil = 0;
+	var EARLY_BUZZ_LOCKOUT_MS = 250;
+	var lastBuzzerStatusLabel = '';
+	var tooEarlyTimer = null;
+	/* Everyone answers (Open mode) and tiebreakers */
+	var allAnswerOpen = false;
+	var allAnswerOpenedAtClient = 0;
+	var allAnswerKind = '';
+	var knewItUsedFor = {};
+	var disputeVoteFor = null;
+	var answerRevealTimer = null;
 
 	function detachPlayerDisputeButton() {
 		var $btn = $('#dispute_btn');
@@ -72,17 +85,22 @@ $(document).ready(function() {
 			.fadeIn('slow');
 	}
 
-	function showPlayerDisputeReview(playerName, answer) {
+	function showPlayerDisputeReview(playerName, answer, mode) {
 		var text =
-			(playerName || 'Contestant') +
-			' answer ' +
-			(answer || '') +
-			' is in dispute, waiting for review team to process...';
+			mode === 'vote'
+				? (playerName || 'Contestant') +
+					' disputed "' +
+					(answer || '') +
+					'". The other players are voting…'
+				: (playerName || 'Contestant') +
+					' answer ' +
+					(answer || '') +
+					' is in dispute, waiting for review team to process...';
 		$('#player_dispute_review_text').text(text);
 		$('#player_dispute_review')
 			.removeClass('player-dispute-review--hidden')
 			.attr('aria-hidden', 'false');
-		postScreenMessage(text, false, 0);
+		postScreenMessage(escapeHtml(text), false, 0);
 	}
 
 	function hidePlayerDisputeReview() {
@@ -110,8 +128,9 @@ $(document).ready(function() {
 
 	socket.on('player room error', function (payload) {
 		var msg = payload && payload.message ? payload.message : 'Room not found.';
-		window.alert(msg);
-		window.location.replace('/home');
+		SimpleModal.alert({ title: "Can't join this room", text: msg, type: 'error' }).then(function () {
+			window.location.replace('/home');
+		});
 	});
 	socket.on('room configuration', function (config) {
 		roomConfiguration = config || {};
@@ -159,8 +178,13 @@ $(document).ready(function() {
 		if (contestantName !== playerName) {
 			return;
 		}
-		window.alert('The host removed you from this room.');
-		window.location.replace('/home');
+		SimpleModal.alert({
+			title: 'Removed from the game',
+			text: 'The host removed you from this room.',
+			type: 'error',
+		}).then(function () {
+			window.location.replace('/home');
+		});
 	});
 	var buzzerLock=false;
 	var finalJeopardyCheck = false;
@@ -204,10 +228,50 @@ $(document).ready(function() {
 			)
 			.addClass('player_buzzer--' + state);
 		$('#player_buzzer_status').text(label);
+		lastBuzzerStatusLabel = label;
 		$('.buzzer')
 			.text(buttonLabel || label)
-			.prop('disabled', state !== 'open' || !playerConnectionOnline)
+			.prop('disabled', (state !== 'open' && state !== 'ready') || !playerConnectionOnline)
 			.attr('aria-label', label);
+	}
+
+	function flashTooEarly() {
+		var $wrap = $('.player_buzzer');
+		$wrap.addClass('player_buzzer--early');
+		$('#player_buzzer_status').text('TOO EARLY — LOCKED OUT FOR A MOMENT');
+		vibratePlayer(20);
+		clearTimeout(tooEarlyTimer);
+		tooEarlyTimer = setTimeout(function () {
+			$wrap.removeClass('player_buzzer--early');
+			$('#player_buzzer_status').text(lastBuzzerStatusLabel);
+		}, 700);
+	}
+
+	/* ---------- "I knew it" and the correct-response toast ---------- */
+	function showKnewItButton() {
+		if (!curQuestionId || knewItUsedFor[curQuestionId] || allAnswerOpen) {
+			return;
+		}
+		$('#knew_it_btn').text('I knew it!').prop('disabled', false).removeAttr('hidden');
+	}
+
+	function hideKnewItButton() {
+		$('#knew_it_btn').attr('hidden', true);
+	}
+
+	function showAnswerReveal(answer) {
+		if (!answer) {
+			return;
+		}
+		$('#answer_reveal_text').text(answer);
+		$('#answer_reveal_toast').removeAttr('hidden');
+		clearTimeout(answerRevealTimer);
+		answerRevealTimer = setTimeout(hideAnswerReveal, 9000);
+	}
+
+	function hideAnswerReveal() {
+		clearTimeout(answerRevealTimer);
+		$('#answer_reveal_toast').attr('hidden', true);
 	}
 
 	function vibratePlayer(pattern) {
@@ -566,6 +630,15 @@ $(document).ready(function() {
 		ensurePlayerBoardMarkup(state['game-markup']);
 		applyPlayedQuestionsFromReload(state['played-question-ids']);
 
+		if (state['all-answer']) {
+			var aaState = state['all-answer'];
+			openAllAnswer(aaState, aaState.remaining);
+			if (aaState.submitted) {
+				lockAllAnswer();
+			}
+			return;
+		}
+
 		var categoryOpen = !!state['category-select-open'];
 		var clueOn = !!state['clue-in-progress'];
 		var buzzedName = state['buzzed-in-player-name'];
@@ -590,10 +663,10 @@ $(document).ready(function() {
 			}
 			$('#question_revealed').html(qText || '').css('display', 'block');
 			scheduleQuestionRevealedTextFit();
-			$('#timer_table').find('td').css('background-color', 'rgb(239, 83, 80)');
+			resetAnswerTimer();
 			questionTimerServer = typeof state['question-timer-count'] === 'number' ? state['question-timer-count'] : 0;
 			buzzerOpen = false;
-			$('.buzzer').css('background-color', 'rgb(105,105,105)');
+			setPlayerBuzzerState('ready', 'GET READY — CLUE IS BEING READ', 'GET READY');
 			if (buzzedName) {
 				if (buzzedClientId === playerClientId) {
 					buzzerLock = true;
@@ -613,9 +686,11 @@ $(document).ready(function() {
 						'TAKEN'
 					);
 					postScreenMessage(
-						(buzzedMember || buzzedName) +
-							(gameMode === 'team' ? ' buzzed in for ' + buzzedName : '') +
-							' and is typing an answer.',
+						escapeHtml(
+							(buzzedMember || buzzedName) +
+								(gameMode === 'team' ? ' buzzed in for ' + buzzedName : ' buzzed in') +
+								' and is typing an answer.'
+						),
 						false,
 						0
 					);
@@ -623,7 +698,6 @@ $(document).ready(function() {
 			} else if (state['player-buzzer-unlocked'] && !state['buzzer-flipped']) {
 				buzzerOpen = true;
 				setPlayerBuzzerState('open', 'BUZZ NOW', 'BUZZ IN');
-				$('.buzzer').css('background-color', 'rgb(76, 175, 80)');
 			}
 			$('#tempGAME').stop(true, true).hide();
 			return;
@@ -633,7 +707,7 @@ $(document).ready(function() {
 			$('#question_revealed').html('Your Question Will Appear Here');
 			scheduleQuestionRevealedTextFit();
 			buzzerOpen = false;
-			$('.buzzer').css('background-color', 'rgb(105,105,105)');
+			setPlayerBuzzerState('waiting', 'WAITING FOR CLUE', 'WAIT');
 			if (playerName === activePlayerName) {
 				clicked = false;
 				displayCategories(true);
@@ -649,7 +723,7 @@ $(document).ready(function() {
 		$('#question_revealed').html('Your Question Will Appear Here');
 		scheduleQuestionRevealedTextFit();
 		buzzerOpen = false;
-		$('.buzzer').css('background-color', 'rgb(105,105,105)');
+		setPlayerBuzzerState('waiting', 'WAITING FOR CLUE', 'WAIT');
 		if (roundTimer > 0) {
 			if (playerName === activePlayerName) {
 				postScreenMessage("YOU'RE UP! PICK A QUESTION.", false, 0);
@@ -672,9 +746,18 @@ $(document).ready(function() {
 		activePlayerName = activePlayerReceive;
 	});
 
+	var answerTimerTotal = 0;
+	function resetAnswerTimer()
+	{
+		answerTimerTotal = 0;
+		var bar = $('#answer_timer_bar');
+		bar.removeClass('answer-timer--low answer-timer--out').attr('aria-valuenow', 100);
+		bar.find('.answer-timer__fill').css('transform', 'scaleX(1)');
+	}
+
 	function endCountdown()
 	{
-		$("#timer_table").find("td").css("background-color", "rgb(239, 83, 80)");
+		resetAnswerTimer();
 	}
 
 	function focusAnswerFieldWithMobileKeyboard() {
@@ -1109,7 +1192,10 @@ $(document).ready(function() {
 
 	  //capture question reveal
 	  socket.on('question reveal',function(question){
-	  	console.log("QUESTION REVEAL SOCKET DATA: " + question);
+	  	hideKnewItButton();
+	  	hideAnswerReveal();
+	  	buzzerOpen = false;
+	  	buzzLockoutUntil = 0;
 	  	displayCategories(false);
 	  	eliminateQuestion(question.questionId);
 	  	listenForClicks = true;
@@ -1117,8 +1203,7 @@ $(document).ready(function() {
 	  	pressedAnswer = false;
 	  	//daily double?
 	  	curQuestionId = question.questionId;
-	  	$(".buzzer").css("background-color", "rgb(76, 175, 80)");
-	  	$("#timer_table").find("td").css("background-color", "rgb(239, 83, 80)");
+	  	resetAnswerTimer();
 	 	if (question.dailyDouble)
 	 	{
 	 		dailyDoubleSegment(question.questionId, question.question, question.playerName);
@@ -1143,6 +1228,7 @@ $(document).ready(function() {
 
 	  //capture timer expiration from other player, times up does not call score update
 	  socket.on('buzzed in times up', function(timesUp){
+	  		hideKnewItButton();
 	  		$("#answer_field").blur();
 	  		
 	  		stopSpeechRecognition();
@@ -1154,7 +1240,6 @@ $(document).ready(function() {
 	  		if(timesUp.playerName == playerName)
 	  		{
 	  			setPlayerBuzzerState('submitted', 'TIME EXPIRED — ANSWER CLOSED', 'TIME UP');
-	  			$(".buzzer").css("background-color", "rgb(105,105,105)");
 	  			postScreenMessage("Just relax and let the other players do the thinking.", false, 0);
 	  		}
 	  		else
@@ -1172,37 +1257,22 @@ $(document).ready(function() {
 	  	{
 	  	  buzzerOpen = false;
 	  	  setPlayerBuzzerState('waiting', 'TIME EXPIRED', 'WAIT');
-	  	  //$(".buzzer").prop("disabled",true);
-	 	  $(".buzzer").css("background-color", "rgb(105,105,105)");
 	  	}
 	  });
 
 	  //buzzers are available to be used after question introduced
 	  socket.on('open buzzer',function(){
 	  		listenForClicks = false;
-	  		console.log("before buzzer lock check");
+	  		hideKnewItButton();
   			if (!buzzerLock)
 			{
 				socket.emit("buzzers opened");//this may fire multiple times to the server, but because the server is only doing anything if the question timer is null it should only fire once which is what we want!
 				staticMessageOff();
-				if (blockClicks)
-				{
-					setTimeout(function(){
-						console.log("clicks open");
-						buzzerOpen = true;
-						setPlayerBuzzerState('open', 'BUZZ NOW', 'BUZZ IN');
-						//$(".buzzer").prop("disabled",false);
-		  				$(".buzzer").css("background-color", "rgb(76, 175, 80)");
-					}, 500);
+				if (!buzzerOpen) {
+					buzzerOpenedAtClient = performance.now();
 				}
-				else
-				{
-					console.log("buzzer open");
-					buzzerOpen = true;
-					setPlayerBuzzerState('open', 'BUZZ NOW', 'BUZZ IN');
-		  			//$(".buzzer").prop("disabled",false);
-		  			$(".buzzer").css("background-color", "rgb(76, 175, 80)");
-	  			}
+				buzzerOpen = true;
+				setPlayerBuzzerState('open', 'BUZZ NOW', 'BUZZ IN');
 	  		}
 	  });
 	  
@@ -1212,27 +1282,71 @@ $(document).ready(function() {
 		if (!$('.player_answer_field').is(':visible')) {
 			setPlayerBuzzerState('waiting', 'BUZZERS LOCKED', 'LOCKED');
 		}
-		//$(".buzzer").prop("disabled",true);
-		$(".buzzer").css("background-color", "rgb(105,105,105)");
 	  });
 
 	//buzzer is pressed buzz in
-	$(".buzzer").click(function(){
-		console.log("clicked player field");
-		if(listenForClicks){
-			console.log("blocked clicks");
-			blockClicks = true;
-		}
-	 	socket.emit('buzzer press test', "BUZZER PRESSED BY : " + playerName);
-		if (!buzzerLock)
-		{
-			if (buzzerOpen)
-			{
-				console.log("buzzer pressed: " + playerName);
-				vibratePlayer([35, 30, 35]);
-				socket.emit('buzzer pressed', playerName);
+	var lastBuzzerPointerDownAt = 0;
+	function pressBuzzer(){
+		var now = performance.now();
+		if (!buzzerOpen) {
+			/* Pressing while the clue is still being read locks you out briefly, like the real show. */
+			if ($('.player_buzzer').hasClass('player_buzzer--ready')) {
+				buzzLockoutUntil = now + EARLY_BUZZ_LOCKOUT_MS;
+				flashTooEarly();
 			}
+			return;
 		}
+		if (buzzerLock) {
+			return;
+		}
+		if (now < buzzLockoutUntil) {
+			flashTooEarly();
+			return;
+		}
+		vibratePlayer([35, 30, 35]);
+		socket.emit('buzzer pressed', {
+			playerName: playerName,
+			reactionMs: Math.round(now - buzzerOpenedAtClient),
+		});
+	}
+
+	// pointerdown fires the moment a finger/mouse touches, instead of on release
+	// like click, so a fast tap is not handicapped against a slower one.
+	$('.buzzer').on('pointerdown', function (e) {
+		if (e.button !== 0 || this.disabled) {
+			return;
+		}
+		lastBuzzerPointerDownAt = Date.now();
+		pressBuzzer();
+	});
+	// Keyboard activation (Enter/Space on the focused button) still arrives as click;
+	// skip the click that follows a pointerdown so a tap does not count twice.
+	$('.buzzer').on('click', function () {
+		if (Date.now() - lastBuzzerPointerDownAt < 1000) {
+			return;
+		}
+		pressBuzzer();
+	});
+	// Space buzzes from anywhere on the page when the buzzer is showing.
+	$(document).on('keydown', function (e) {
+		if (e.key !== ' ' && e.code !== 'Space') {
+			return;
+		}
+		if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) {
+			return;
+		}
+		if ($(e.target).closest('input, textarea, select, button, a, [contenteditable="true"], [role="button"]').length) {
+			return;
+		}
+		if (
+			document.body.classList.contains('simple-modal-open') ||
+			!$('.player_buzzer').is(':visible') ||
+			$('.buzzer').prop('disabled')
+		) {
+			return;
+		}
+		e.preventDefault();
+		pressBuzzer();
 	});
 
 	//capture buzzer press from all connected players //used to be buzzer pressed
@@ -1241,6 +1355,8 @@ $(document).ready(function() {
 	 	{
 	 		if (pressed.playerName === playerName) {
 	 			buzzerLock = true;
+	 		} else {
+	 			showKnewItButton();
 	 		}
 	 		var responder = pressed.memberName || pressed.playerName;
 	 		setPlayerBuzzerState(
@@ -1250,9 +1366,11 @@ $(document).ready(function() {
 	 			'TAKEN'
 	 		);
 	 		postScreenMessage(
-	 			responder +
-	 				(gameMode === 'team' ? ' buzzed in for ' + pressed.playerName : '') +
-	 				" and is typing an answer.",
+	 			escapeHtml(
+	 				responder +
+	 					(gameMode === 'team' ? ' buzzed in for ' + pressed.playerName : ' buzzed in') +
+	 					' and is typing an answer.'
+	 			),
 	 			false,
 	 			0
 	 		);
@@ -1265,7 +1383,6 @@ $(document).ready(function() {
 	  		beginCountdown(answerTime);
 	 		switchBuzzer(false);
 			buzzerLock=true; //we know if this instance of the player buzzed in, disable the buzzer for the remainder of this question
-			$(".buzzer").css("background-color", "rgb(105,105,105)"); //background-color: rgb(76, 175, 80);
 	 	}
 	 });
 
@@ -1323,29 +1440,17 @@ $(document).ready(function() {
 	 }
 
 	 function drawTimeBlocks(remainingTime){
-
-	 	var answerTimeDivisor = answerTime/5;
-
-	 	switch(remainingTime)
-			{
-			case answerTime - answerTimeDivisor:
-				$(".timer_cell_5").css("background-color", "black");
-				break;
-			case answerTime - answerTimeDivisor * 2:
-				$(".timer_cell_4").css("background-color", "black");
-				break;
-			case answerTime - answerTimeDivisor * 3:
-				$(".timer_cell_3").css("background-color", "black");
-				break;
-			case answerTime - answerTimeDivisor * 4:
-				$(".timer_cell_2").css("background-color", "black");
-				break;
-			case answerTime - answerTimeDivisor * 5:
-				$(".timer_cell_1").css("background-color", "black");
-				break;
-			default:
-				break;	
-			}
+	 	var remaining = Math.max(0, Number(remainingTime) || 0);
+	 	// Total is the full answer time, or longer if the server started a longer clock (e.g. daily double).
+	 	if (!answerTimerTotal || remaining > answerTimerTotal) {
+	 		answerTimerTotal = Math.max(Number(answerTime) || 0, remaining) || 1;
+	 	}
+	 	var fraction = Math.min(1, remaining / answerTimerTotal);
+	 	var bar = $('#answer_timer_bar');
+	 	bar.find('.answer-timer__fill').css('transform', 'scaleX(' + fraction + ')');
+	 	bar.attr('aria-valuenow', Math.round(fraction * 100));
+	 	bar.toggleClass('answer-timer--low', remaining > 0 && fraction <= 0.34);
+	 	bar.toggleClass('answer-timer--out', remaining <= 0);
 	 }
 
 	 //on answer submission submit answer
@@ -1372,10 +1477,18 @@ $(document).ready(function() {
 				switchBuzzer(true);
 		  		endCountdown();
 		  		console.log(playerName);
-		  		socket.emit('answer selection', {answer: answer, questionId: curQuestionId, playerName: playerName, finalJeopardyCheck: finalJeopardyCheck});
+		  		socket.emit('answer selection', {
+		  			answer: answer,
+		  			questionId: curQuestionId,
+		  			playerName: playerName,
+		  			finalJeopardyCheck: finalJeopardyCheck,
+		  			elapsedMs: allAnswerOpen ? Math.round(performance.now() - allAnswerOpenedAtClient) : undefined,
+		  		});
 		        $('#answer_field').val('');
-		        console.log(finalJeopardyCheck);
-		        if(finalJeopardyCheck)
+		        if (allAnswerOpen) {
+		        	postScreenMessage("Answer locked in — waiting for everyone else.", false, 0);
+		        }
+		        else if(finalJeopardyCheck)
 		        {
 		        	postScreenMessage("Answer locked in — watch the screen.", false, 0);
 		        }
@@ -1415,6 +1528,7 @@ $(document).ready(function() {
 	 socket.on('score update', function(score){
 	 	hidePlayerDisputeButton();
 	 	hidePlayerDisputeReview();
+	 	hideKnewItButton();
 
 	 	if (playerName == score.playerName)
 	 	{
@@ -1500,13 +1614,250 @@ $(document).ready(function() {
 
 	 socket.on('answer dispute started', function (data) {
 	 	hidePlayerDisputeButton();
-	 	showPlayerDisputeReview(data && data.playerName, data && data.answer);
+	 	hideKnewItButton();
+	 	showPlayerDisputeReview(data && data.playerName, data && data.answer, data && data.mode);
 	 	setPlayerBuzzerState('waiting', 'ANSWER IN DISPUTE — PLEASE WAIT', 'WAIT');
 	 });
+
+
+	/* ---------- Everyone answers (Open mode) and tiebreakers ---------- */
+
+	function openAllAnswer(data, remaining) {
+		allAnswerOpen = true;
+		allAnswerKind = data.kind || 'clue';
+		allAnswerOpenedAtClient = performance.now() - Math.max(0, (data.seconds - (remaining == null ? data.seconds : remaining)) * 1000);
+		curQuestionId = data.questionId;
+		pressedAnswer = false;
+		buzzerOpen = false;
+		hideKnewItButton();
+		hideAnswerReveal();
+		displayCategories(false);
+		$('#tempGAME').stop(true, true).hide();
+		$('#question_revealed').html(data.question || '').css('display', 'block');
+		scheduleQuestionRevealedTextFit();
+		staticMessageOff();
+		resetAnswerTimer();
+		answerTimerTotal = Math.max(1, Number(data.seconds) || 20);
+		drawTimeBlocks(remaining == null ? data.seconds : remaining);
+		$('#answer_field').val('').attr(
+			'placeholder',
+			allAnswerKind === 'tiebreaker' ? 'Tiebreaker — fastest correct wins' : 'Everyone answers — be quick!'
+		);
+		switchBuzzer(false);
+		$('#player_answer_countdown').text((remaining == null ? data.seconds : remaining) + 's');
+	}
+
+	function lockAllAnswer() {
+		pressedAnswer = true;
+		$('#answer_field').blur();
+		$('.player_answer_field').css('display', 'none');
+		postScreenMessage('Answer locked in — waiting for everyone else.', false, 0);
+	}
+
+	function closeAllAnswer() {
+		allAnswerOpen = false;
+		$('#answer_field').attr('placeholder', '');
+	}
+
+	socket.on('all answer open', function (data) {
+		if (!data || (data.participants && data.participants.indexOf(playerName) === -1)) {
+			if (data && data.kind === 'tiebreaker') {
+				postScreenMessage('Tiebreaker in progress — watch the screen.', false, 0);
+			}
+			return;
+		}
+		vibratePlayer(30);
+		openAllAnswer(data, data.seconds);
+	});
+
+	socket.on('all answer interval', function (data) {
+		if (!allAnswerOpen || !data) {
+			return;
+		}
+		drawTimeBlocks(data.remaining);
+		$('#player_answer_countdown').text(Math.max(0, data.remaining) + 's');
+		/* Time's up: send whatever was typed so a half-finished answer still counts. */
+		if (data.remaining <= 0 && !pressedAnswer) {
+			var typed = String($('#answer_field').val() || '').trim();
+			if (typed) {
+				$('#answer_submit').trigger('submit');
+			} else {
+				pressedAnswer = true;
+				$('#answer_field').blur();
+				$('.player_answer_field').css('display', 'none');
+				postScreenMessage("Time's up!", false, 0);
+			}
+		}
+	});
+
+	socket.on('all answer locked', function () {
+		lockAllAnswer();
+	});
+
+	socket.on('all answer results', function (data) {
+		closeAllAnswer();
+		if (!data) {
+			return;
+		}
+		$('#answer_field').blur();
+		$('.player_answer_field').css('display', 'none');
+		resetAnswerTimer();
+		var mine = null;
+		(data.results || []).forEach(function (r) {
+			if (r.playerName === playerName) {
+				mine = r;
+			}
+		});
+		if (mine && data.kind === 'clue') {
+			playerScore = mine.score;
+			$('#player_score').html(mine.score);
+		}
+		var headline;
+		if (!mine) {
+			headline = data.fastestPlayerName ? escapeHtml(data.fastestPlayerName) + ' was fastest.' : 'Nobody got it.';
+		} else if (mine.correct) {
+			headline = mine.fastest
+				? '⚡ Fastest correct' + (mine.delta ? ' — +$' + mine.delta : '!')
+				: '✓ Correct' + (mine.delta ? ' — +$' + mine.delta : '');
+			vibratePlayer([30, 40, 30]);
+		} else {
+			headline = mine.answered ? '✗ Not quite' : 'No answer';
+		}
+		postScreenMessage(
+			'<div class="all-answer-result">' +
+				'<p class="all-answer-result__headline">' + headline + '</p>' +
+				(mine && mine.answered ? '<p class="all-answer-result__given">You said: ' + escapeHtml(mine.answer) + '</p>' : '') +
+				'</div>',
+			false,
+			0
+		);
+		showAnswerReveal(data.actualAnswer);
+		if (data.kind === 'clue') {
+			eliminateQuestion(data.questionId);
+		}
+		setPlayerBuzzerState('waiting', 'CLUE COMPLETE', 'WAIT');
+		switchBuzzer(true);
+	});
+
+	socket.on('everyone answers updated', function (data) {
+		if (roomConfiguration) {
+			roomConfiguration.everyoneAnswers = !!(data && data.enabled);
+		}
+	});
+
+	/* ---------- Correct response on every phone ---------- */
+	socket.on('clue answer reveal', function (data) {
+		if (!data || allAnswerOpen) {
+			return;
+		}
+		hideKnewItButton();
+		showAnswerReveal(data.answer);
+	});
+
+	/* ---------- "I knew it" ---------- */
+	$('#knew_it_btn').on('click', function () {
+		if (!curQuestionId || knewItUsedFor[curQuestionId]) {
+			return;
+		}
+		knewItUsedFor[curQuestionId] = true;
+		socket.emit('i knew it', { questionId: curQuestionId });
+		$(this).prop('disabled', true).text('Noted 👍');
+		vibratePlayer(15);
+		var btn = this;
+		setTimeout(function () {
+			$(btn).attr('hidden', true);
+		}, 1200);
+	});
+
+	/* ---------- Peer vote on a disputed ruling ---------- */
+	function closeDisputeVote() {
+		if (disputeVoteFor) {
+			disputeVoteFor = null;
+			SimpleModal.close();
+		}
+	}
+
+	socket.on('dispute vote open', function (data) {
+		if (!data || !data.voters || data.voters.indexOf(playerName) === -1) {
+			return;
+		}
+		hideKnewItButton();
+		disputeVoteFor = data.questionId;
+		vibratePlayer([20, 40, 20]);
+		SimpleModal.confirm({
+			title: (data.playerName || 'A player') + ' disputes the ruling',
+			text:
+				'They said: "' + (data.answer || '') + '"\nCorrect response: "' + (data.actualAnswer || '') +
+				'"\n\nShould their answer count? (' + (data.seconds || 15) + ' seconds to vote)',
+			confirmText: 'Accept it',
+			cancelText: 'Reject it',
+		}).then(function (accept) {
+			if (disputeVoteFor !== data.questionId) {
+				return;
+			}
+			disputeVoteFor = null;
+			socket.emit('dispute vote', { questionId: data.questionId, accept: !!accept });
+			postScreenMessage('Vote sent — waiting for the others.', false, 0);
+		});
+	});
+
+	socket.on('dispute vote closed', function () {
+		closeDisputeVote();
+	});
+
+	/* ---------- Tiebreaker ---------- */
+	socket.on('tiebreaker announced', function (data) {
+		if (!data) {
+			return;
+		}
+		var inIt = (data.players || []).indexOf(playerName) !== -1;
+		postScreenMessage(
+			inIt
+				? '<div class="all-answer-result"><p class="all-answer-result__headline">Tiebreaker!</p>' +
+					'<p class="all-answer-result__given">Listen to the clue, then type your answer. Fastest correct response wins.</p></div>'
+				: 'Tiebreaker in progress — watch the screen.',
+			false,
+			0
+		);
+		if (inIt) {
+			vibratePlayer([40, 60, 40]);
+		}
+	});
+
+	/* ---------- End-of-game stats ---------- */
+	socket.on('game stats', function (stats) {
+		var mine = null;
+		(stats || []).forEach(function (row, index) {
+			if (row.name === playerName) {
+				mine = Object.assign({ place: index + 1 }, row);
+			}
+		});
+		if (!mine) {
+			return;
+		}
+		var lines = [
+			['Finished', '#' + mine.place + ' · $' + mine.score],
+			['Right / wrong', mine.correct + ' / ' + mine.wrong + (mine.accuracy != null ? ' (' + mine.accuracy + '%)' : '')],
+			['Average buzz', mine.avgBuzzMs != null ? (mine.avgBuzzMs / 1000).toFixed(2) + 's' : '—'],
+			['No-wager score', '$' + mine.coryat],
+			['Best category', mine.bestCategory || '—'],
+			['“I knew it”', String(mine.knewIt || 0)],
+		];
+		var html =
+			'<div class="player-stats-card"><p class="player-stats-card__title">Your game</p><dl>' +
+			lines.map(function (l) {
+				return '<dt>' + escapeHtml(l[0]) + '</dt><dd>' + escapeHtml(l[1]) + '</dd>';
+			}).join('') +
+			'</dl></div>';
+		setTimeout(function () {
+			postScreenMessage(html, false, 0);
+		}, 6000);
+	});
 
 	 socket.on('dispute resolved', function (data) {
 	 	hidePlayerDisputeButton();
 	 	hidePlayerDisputeReview();
+	 	closeDisputeVote();
 	 	if (!data) {
 	 		return;
 	 	}
@@ -1686,6 +2037,10 @@ $(document).ready(function() {
 	socket.on('new game', function(){
 		playerScore = 0;
 		curQuestionId = '';
+		knewItUsedFor = {};
+		allAnswerOpen = false;
+		hideKnewItButton();
+		hideAnswerReveal();
 		finalJeopardyCheck = false;
 		clicked = false;
 		questionTimerServer;
@@ -1699,7 +2054,7 @@ $(document).ready(function() {
 		$("#player_score").html("0");
 		$('.player_bet_field').css('display', 'none');
 		$('#login_container').css('display', 'none');
-	 	$(".buzzer").css("background-color", "rgb(105,105,105)");
+		setPlayerBuzzerState('waiting', 'WAITING FOR CLUE', 'WAIT');
 		$('.restart').css('display', 'none');
 		$('.player_answer_field').css('display', 'none');
 		$(".player_buzzer").css("display", "block");
@@ -1945,27 +2300,6 @@ $(document).ready(function() {
 	{
 		$('#message_overlay').slideUp('fast');
 	}
-
-	//ANIMATIONS
-	  // jquery transit is used to handle the animation
-   $('#login_name').focusin(function() {
-        var $label = $('#login_container .wrap-label label');
-        var $pen = $label.next('.login-name-pen-icon');
-        $label.transition({x:'80px'},500,'ease');
-        $pen.transition({x:'5px'},500, 'ease');
-			//setTimeout needed for Chrome, for some reson there is no animation from left to right, the pen is immediately present. Slight delay to adding the animation class fixes it
-	         setTimeout(function(){
-			    $pen.addClass('move-pen');
-		      },100);
-			
-			});
-			  
-			  $('#login_name').focusout(function() {
-	          var $label = $('#login_container .wrap-label label');
-	          var $pen = $label.next('.login-name-pen-icon');
-	          $label.transition({x:'0px'},500,'ease');
-	          $pen.transition({x:'-100px'},500, 'ease').removeClass('move-pen');
-	});
 
 	// Web Speech API (Chrome/Edge/Safari): dictation runs entirely on the player's device.
 	var final_transcript = '';

@@ -18,12 +18,153 @@ body{
 	border: 0 !important;
 }
 
+/* Shared theme: one look across host lobby, join page, player phone and host intro. */
+:root {
+	--jeo-blue: #0a2f8f;
+	--jeo-navy: #082866;
+	--jeo-ink: #030b26;
+	--jeo-gold: #ffea00;
+	--jeo-gold-deep: #e8b800;
+	--jeo-bg: radial-gradient(circle at top, #164f9d 0, #082866 46%, #030b26 100%);
+}
+html:has(body.theme-page) {
+	background: var(--jeo-ink);
+}
+body.theme-page {
+	min-height: 100vh;
+	min-height: 100dvh;
+	background: var(--jeo-bg);
+	background-attachment: fixed;
+	color: #fff;
+}
+
+.fancy_button {
+	display: inline-block;
+	min-height: 48px;
+	margin-top: 20px;
+	padding: 12px 32px;
+	border: 2px solid transparent;
+	border-radius: 999px;
+	background: linear-gradient(180deg, var(--jeo-gold), var(--jeo-gold-deep));
+	color: #0b1a3d;
+	font-family: 'Korinna', sans-serif;
+	font-size: 1.35rem;
+	font-weight: 800;
+	letter-spacing: 0.04em;
+	text-shadow: none;
+	cursor: pointer;
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+	transition: transform 120ms ease, box-shadow 120ms ease, filter 120ms ease;
+	touch-action: manipulation;
+}
+.fancy_button:hover:not(:disabled) {
+	filter: brightness(1.06);
+	box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+}
+.fancy_button:active:not(:disabled) {
+	transform: translateY(2px);
+	box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+}
+.fancy_button:focus-visible {
+	outline: 3px solid #fff;
+	outline-offset: 3px;
+}
+.fancy_button:disabled {
+	border-color: rgba(255, 255, 255, 0.2);
+	background: rgba(255, 255, 255, 0.1);
+	color: rgba(255, 255, 255, 0.55);
+	box-shadow: none;
+	cursor: not-allowed;
+}
+.fancy_button--secondary {
+	border-color: rgba(255, 255, 255, 0.55);
+	background: rgba(255, 255, 255, 0.08);
+	color: #fff;
+	box-shadow: none;
+}
+.fancy_button--secondary:hover:not(:disabled) {
+	border-color: var(--jeo-gold);
+	background: rgba(255, 255, 255, 0.14);
+}
+
+/* Player join page (/home) */
+.join-page {
+	box-sizing: border-box;
+	width: min(100%, 440px);
+	margin: 0 auto;
+	padding: clamp(40px, 12vh, 120px) 20px 40px;
+	text-align: center;
+	text-shadow: none;
+}
+.join-page__eyebrow {
+	margin: 0;
+	color: var(--jeo-gold);
+	font-size: 14px;
+	font-weight: 900;
+	letter-spacing: 0.14em;
+	text-transform: uppercase;
+}
+.join-page__header h1 {
+	margin: 6px 0 8px;
+	font-size: clamp(28px, 8vw, 44px);
+	line-height: 1.1;
+}
+.join-page__header p:last-child {
+	margin: 0 0 28px;
+	color: #d7e6ff;
+	font-size: 17px;
+}
+.join-form {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 14px;
+}
+.join-form__input {
+	box-sizing: border-box;
+	width: 100%;
+	padding: 14px 16px;
+	border: 2px solid rgba(255, 255, 255, 0.35);
+	border-radius: 14px;
+	background: rgba(0, 0, 0, 0.35);
+	color: #fff;
+	font-family: 'Korinna', sans-serif;
+	font-size: clamp(34px, 11vw, 48px);
+	font-weight: 800;
+	letter-spacing: 0.3em;
+	text-align: center;
+	text-transform: uppercase;
+	text-indent: 0.3em; /* balance the trailing letter-spacing so the code looks centred */
+}
+.join-form__input::placeholder {
+	color: rgba(255, 255, 255, 0.25);
+}
+.join-form__input:focus {
+	border-color: var(--jeo-gold);
+	outline: none;
+	box-shadow: 0 0 0 4px rgba(255, 234, 0, 0.25);
+}
+.join-form__input[aria-invalid="true"] {
+	border-color: #ff8a80;
+}
+.join-form__submit {
+	margin-top: 0;
+	width: 100%;
+}
+.join-form__error {
+	min-height: 1.4em;
+	margin: 0;
+	color: #ffb4ab;
+	font-size: 16px;
+	line-height: 1.4;
+}
+
 /* Host game-mode selection */
 .host-mode-select {
 	min-height: 100vh;
 	box-sizing: border-box;
 	padding: clamp(28px, 5vw, 72px);
-	background: radial-gradient(circle at top, #164f9d 0, #082866 46%, #030b26 100%);
+	background: var(--jeo-bg);
 	color: #fff;
 	text-shadow: none;
 }
@@ -134,20 +275,31 @@ body{
 }
 
 #login_container{
-    width: 100%;
-    height: 100%;
+    position: fixed;
+    inset: 0;
     z-index: 97;
-    position:absolute;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    box-sizing: border-box;
+    padding: max(56px, env(safe-area-inset-top)) 20px 24px;
+    overflow-y: auto;
+    background: var(--jeo-bg);
+    color: #fff;
 }
 
 /* player login */
 .login
 {
-	top: 50%;
-    transform: translateY(-50%);
     position: relative;
-    margin: auto;
-    width: 300px;
+    box-sizing: border-box;
+    width: min(100%, 360px);
+}
+@media (min-height: 700px) and (min-width: 700px) {
+    #login_container {
+        align-items: center;
+        padding-top: 24px;
+    }
 }
 
 #player_login
@@ -580,7 +732,7 @@ body.host-many-players .player_type__countdown {
 	box-sizing: border-box;
 	text-align: center;
 	color: #ffea00;
-	background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0;/*#3f51b5;*/
+	background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0;/*#3f51b5;*/
 	font-family: 'Korinna', sans-serif;
 	font-weight: 900;
 	overflow: hidden;
@@ -695,7 +847,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 {
 	top: 0px;
     right: 0px;
-    background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0;/* #3f51b5;*/
+    background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0;/* #3f51b5;*/
     position: fixed;
     width: 100%;
     height: 100%;
@@ -716,7 +868,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 	top: 0px;
     right: 0px;
     z-index: 10;
-    background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0; /*#3f51b5;*/
+    background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0; /*#3f51b5;*/
     position: fixed;
     width: 85%;
     font-size: 65px;
@@ -796,7 +948,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 	height:inherit;
 }
 
-#start_button, .game_select_button *{
+#start_button {
 	border-radius: 10px;
     -moz-border-radius: 10px;
     -webkit-border-radius: 10px;
@@ -879,23 +1031,6 @@ body.host-many-players #game_board tr:not(:first-child) td {
 	text-align: center;
 }
 
- .game_select_button *{
-    background-color:rgba(21, 101, 192, 0.9);
-    font-size: 50px;
-    padding-bottom: 50px;
-    padding-top: 50px;
- }
-
- #game_select_button_container{
- 	position: absolute;
-    top:50%;
-    left: 50%;
-    right: 0;
-    width: 1000px;
-    height: 300px;
-    margin: -150px 0 0 -500px;
-    text-align:center;
- }
 
 #message_overlay h2{
 	font-family: 'Korinna', sans-serif;
@@ -987,7 +1122,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 #category_container, #player_container{
 	top: 0px;
     right: 0px;
-    background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0;/* #3f51b5;*/
+    background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0;/* #3f51b5;*/
     position: fixed;
     width: 100%;
     height: 100%;
@@ -999,7 +1134,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 .category_display{
 	width: inherit;
 	height: inherit;
-	background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0; /*#3f51b5;*/
+	background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0; /*#3f51b5;*/
 	font-family: 'Korinna', sans-serif;
 	font-weight: 800;
 	text-align:center;
@@ -1036,7 +1171,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 	width:inherit !important;
 	width: inherit;
 	height: inherit;
-	background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0; /* #3f51b5;*/
+	background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0; /* #3f51b5;*/
 	font-family: 'Korinna', sans-serif;
 	font-weight: 800;
 }
@@ -1120,12 +1255,17 @@ body.host-many-players #game_board tr:not(:first-child) td {
 /* PLAYER BOARD */
 
 .buzzer {
-  padding: 0 10%;
-  font-size: 64px;
+  padding: 0 4%;
+  font-size: clamp(34px, 11vw, 64px);
+  white-space: nowrap;
+  font-family: 'Korinna', sans-serif;
   cursor: pointer;
   text-decoration: none;
-  outline: none;
   color: #fff;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
   background-color: #4CAF50;
   border: none;
   border-radius: 15px;
@@ -1135,7 +1275,7 @@ body.host-many-players #game_board tr:not(:first-child) td {
 }
 
 .player_field_container{
-	background: #2980b9 url(https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png) repeat 0 0;/* #3f51b5;*/
+	background: var(--jeo-bg);
 	top: 0px;
     right: 0px;
     position: fixed;
@@ -1146,12 +1286,33 @@ body.host-many-players #game_board tr:not(:first-child) td {
     z-index: 1;
 }
 
-.buzzer:hover {background-color: #3e8e41}
+.buzzer:focus-visible {
+  outline: 4px solid var(--jeo-gold);
+  outline-offset: 4px;
+}
 
-.buzzer:active {
-  background-color: #3e8e41;
+.buzzer:active:not(:disabled) {
   box-shadow: 0 5px #666;
   transform: translateY(4px);
+}
+
+.player-buzzer-hint {
+  display: none;
+  margin: 0;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 13px;
+  text-shadow: none;
+}
+.player-buzzer-hint kbd {
+  padding: 1px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-radius: 4px;
+  font-family: inherit;
+}
+@media (hover: hover) and (pointer: fine) {
+  .player-buzzer-hint {
+    display: block;
+  }
 }
 
 .login {
@@ -1430,16 +1591,40 @@ body.host-many-players #game_board tr:not(:first-child) td {
 .player_answer_field{
 	text-align:center;
 }
-/*timer*/
-#timer_table{
-	width:100%;
-	height:60%;
-	padding-top:30px;
+/* Answer timer: one bar that shrinks from both ends toward the centre. */
+.player_timer {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+	padding: 0 6%;
 }
-
-#timer_table td{
-	border: 5px solid #757575;
-	background-color: rgb(239, 83, 80);
+.answer-timer {
+	width: 100%;
+	height: clamp(14px, 3.5vh, 28px);
+	overflow: hidden;
+	border: 2px solid rgba(255, 255, 255, 0.5);
+	border-radius: 999px;
+	background: rgba(0, 0, 0, 0.45);
+}
+.answer-timer__fill {
+	width: 100%;
+	height: 100%;
+	border-radius: inherit;
+	background: var(--jeo-gold);
+	transform-origin: center;
+	transition: transform 0.95s linear, background-color 0.3s ease;
+}
+.answer-timer--low .answer-timer__fill {
+	background: #ff5a4f;
+}
+.answer-timer--out {
+	border-color: #ff5a4f;
+}
+@media (prefers-reduced-motion: reduce) {
+	.answer-timer__fill {
+		transition: none;
+	}
 }
 
 /* CSS FOR MOBILE*/
@@ -1492,10 +1677,6 @@ body.host-many-players #game_board tr:not(:first-child) td {
 	#message_overlay h2
 	{
 		font-size: 3em;
-	}
-	#timer_table
-	{
-		height: 100%;
 	}
 	#bet_field, #bet_button {
 		font-size: 2em;
@@ -1571,7 +1752,7 @@ video {
 
 /*background animate*/
 #message_overlay{
-    background: #2980b9 url('https://static.tumblr.com/03fbbc566b081016810402488936fbae/pqpk3dn/MRSmlzpj3/tumblr_static_bg3.png') repeat 0 0;
+    background: #2980b9 url(../game-media/images/static_bg.png) repeat 0 0;
 	-webkit-animation: 10s linear 0s normal none infinite animate;
 	-moz-animation: 10s linear 0s normal none infinite animate;
 	-ms-animation: 10s linear 0s normal none infinite animate;
@@ -1632,4 +1813,132 @@ button:disabled {
 		scroll-behavior: auto !important;
 		transition-duration: 0.01ms !important;
 	}
+}
+/* ---------- Gameplay: early-buzz lockout ---------- */
+.player_buzzer--early .buzzer {
+	animation: buzzer-too-early 0.35s ease-in-out;
+	background: #7a1712 !important;
+}
+.player_buzzer--early #player_buzzer_status {
+	color: #ff9c94;
+}
+@keyframes buzzer-too-early {
+	0%, 100% { transform: translateX(0); }
+	25% { transform: translateX(-8px); }
+	75% { transform: translateX(8px); }
+}
+@media (prefers-reduced-motion: reduce) {
+	.player_buzzer--early .buzzer {
+		animation: none;
+	}
+}
+
+/* ---------- "I knew it" ---------- */
+.knew-it-btn {
+	display: none;
+	position: fixed;
+	left: 50%;
+	bottom: max(28px, calc(env(safe-area-inset-bottom) + 16px));
+	z-index: 8999; /* above the full-screen message ("X is typing an answer") */
+	transform: translateX(-50%);
+	min-width: min(70vw, 260px);
+	padding: 12px 22px;
+	border: 2px solid rgba(255, 234, 0, 0.6);
+	border-radius: 999px;
+	background: rgba(0, 0, 0, 0.35);
+	color: #ffea00;
+	font-family: 'Korinna', sans-serif;
+	font-size: clamp(16px, 4.2vw, 22px);
+	font-weight: 900;
+	cursor: pointer;
+	touch-action: manipulation;
+}
+.knew-it-btn:not([hidden]) {
+	display: block;
+}
+.knew-it-btn:disabled {
+	opacity: 0.7;
+	cursor: default;
+}
+.knew-it-btn:focus-visible {
+	outline: 3px solid #ffea00;
+	outline-offset: 3px;
+}
+
+/* ---------- Correct-response toast on phones ---------- */
+.answer-reveal-toast {
+	position: fixed;
+	left: 50%;
+	bottom: max(16px, env(safe-area-inset-bottom));
+	z-index: 9000;
+	transform: translateX(-50%);
+	box-sizing: border-box;
+	width: min(92vw, 520px);
+	padding: 12px 18px;
+	border: 2px solid rgba(255, 234, 0, 0.55);
+	border-radius: 14px;
+	background: rgba(3, 11, 38, 0.95);
+	color: #fff;
+	font-family: 'Korinna', sans-serif;
+	text-align: center;
+	box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+.answer-reveal-toast[hidden] {
+	display: none;
+}
+.answer-reveal-toast__label {
+	display: block;
+	color: #d7e6ff;
+	font-size: 12px;
+	letter-spacing: 0.12em;
+	text-transform: uppercase;
+}
+.answer-reveal-toast strong {
+	display: block;
+	margin-top: 2px;
+	color: #ffea00;
+	font-size: clamp(20px, 5.5vw, 30px);
+	overflow-wrap: anywhere;
+}
+
+/* ---------- Everyone-answers result + stats card on phones ---------- */
+.all-answer-result p,
+.player-stats-card p {
+	margin: 0;
+}
+.all-answer-result__headline {
+	font-size: clamp(24px, 7vw, 40px);
+	font-weight: 900;
+}
+.all-answer-result__given {
+	margin-top: 8px !important;
+	font-size: clamp(16px, 4.5vw, 22px);
+	opacity: 0.85;
+	overflow-wrap: anywhere;
+}
+.player-stats-card {
+	text-align: left;
+}
+.player-stats-card__title {
+	margin-bottom: 8px !important;
+	color: #ffea00;
+	font-size: clamp(18px, 5vw, 26px);
+	font-weight: 900;
+	text-align: center;
+	text-transform: uppercase;
+}
+.player-stats-card dl {
+	display: grid;
+	grid-template-columns: auto 1fr;
+	gap: 6px 14px;
+	margin: 0;
+	font-size: clamp(15px, 4.2vw, 20px);
+}
+.player-stats-card dt {
+	opacity: 0.75;
+}
+.player-stats-card dd {
+	margin: 0;
+	font-weight: 900;
+	overflow-wrap: anywhere;
 }

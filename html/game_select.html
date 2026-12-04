@@ -2,22 +2,41 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0, shrink-to-fit=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, shrink-to-fit=no">
+  <meta name="theme-color" content="#082866">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <title>Join game</title>
   <link rel="stylesheet" type="text/css" href="/css/style.css">
-  <link rel="stylesheet" href="/css/simple_modal.css">
 </head>
-<body>
-  <div id="game_select_button_container">
-    <div class="game_select_button">
-      <button type="button" class="player_join_button fancy_button bg-gradient1">Join with room code</button>
-    </div>
-  </div>
+<body class="theme-page">
+  <main class="join-page">
+    <header class="join-page__header">
+      <p class="join-page__eyebrow">Join a game</p>
+      <h1>Enter the room code</h1>
+      <p>It's shown on the host's screen.</p>
+    </header>
+    <form id="join_form" class="join-form" novalidate>
+      <label for="room_code_input" class="visually-hidden">Room code</label>
+      <input
+        id="room_code_input"
+        class="join-form__input"
+        name="room"
+        autocomplete="off"
+        autocapitalize="characters"
+        autocorrect="off"
+        spellcheck="false"
+        maxlength="8"
+        enterkeyhint="go"
+        placeholder="ABCD"
+        aria-describedby="join_error"
+        autofocus
+      >
+      <button type="submit" id="join_submit" class="fancy_button join-form__submit">Join</button>
+      <p id="join_error" class="join-form__error" role="alert"></p>
+    </form>
+  </main>
   <script src="/socket.io/socket.io.js"></script>
   <script src="/javascript/libraries/jquery-3.7.1.min.js"></script>
-  <script src="/javascript/libraries/simple_modal.js"></script>
-  <script src="/javascript/libraries/gradients.js"></script>
   <script src="/javascript/pages/game_select.js"></script>
 </body>
 </html>

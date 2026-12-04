@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const namor = require('namor');
+const QRCode = require('qrcode');
 const config = require('./lib/config');
 const { ensureGameHighScoreFile } = require('./lib/ensureDataFiles');
 const { Player, Question } = require('./lib/models');
@@ -26,6 +27,7 @@ const {
 	OPTIONS_VOTE_TIMEOUT_MS,
 } = require('./lib/gameRoom');
 const jarchiveDynamic = require('./lib/jarchiveDynamicGame');
+const gameplay = require('./lib/gameplay');
 
 ensureGameHighScoreFile(config.paths.gameHighScore);
 
@@ -208,6 +210,8 @@ app.use(
 	'/temp-media',
 	express.static(path.join(__dirname, 'temp-media'), { dotfiles: 'deny' })
 );
+// Korinna font (css/korinna-fonts.css points at /public/fonts/...).
+app.use('/public', express.static(path.join(__dirname, 'public'), { dotfiles: 'deny' }));
 app.get('/favicon.svg', function (req, res) {
 	res.type('image/svg+xml');
 	res.sendFile(path.join(__dirname, 'favicon.svg'));
@@ -258,6 +262,25 @@ app.get('/game/:roomCode', function (req, res) {
 		return res.redirect('/game');
 	}
 	res.sendFile(__dirname + '/html/index.html');
+});
+
+// Join QR code, rendered on this server so room links never go to a third party
+// and the code still appears on a LAN with no internet access.
+app.get('/game/:roomCode/join-qr.svg', function (req, res) {
+	var code = normRoom(req.params.roomCode);
+	if (!code || !gameRooms.has(code)) {
+		return res.status(404).end();
+	}
+	var base = publicBaseUrlForSocket({ handshake: { headers: req.headers, secure: req.secure } });
+	var joinUrl = base + '/player?room=' + encodeURIComponent(code);
+	QRCode.toString(joinUrl, { type: 'svg', margin: 2, errorCorrectionLevel: 'M' })
+		.then(function (svg) {
+			res.set('Cache-Control', 'no-store');
+			res.type('image/svg+xml').send(svg);
+		})
+		.catch(function () {
+			res.status(500).end();
+		});
 });
 
 var roomCreationWindows = new Map();
@@ -415,6 +438,9 @@ function clearAllRoomTimers(room) {
 	if (!room) {
 		return;
 	}
+	clearBuzzWindow(room);
+	clearAllAnswer(room);
+	clearDisputeVote(room);
 	clearCategoryAutoPickTimer(room);
 	clearFinalJeopardyWagerTimer(room);
 	clearOptionsVoteTimer(room);
@@ -515,9 +541,11 @@ function applyQuestionSelection(room, questionId) {
 	if (!room.categorySelectOpen || !clueIdMatchesRound(questionId, room.isSecondRound)) {
 		return;
 	}
-	if (room.clueInProgress) {
+	if (room.clueInProgress || room.allAnswer) {
 		return;
 	}
+	/* Rotation passes the pick to whoever is after the player who chose this clue. */
+	room.clueChooser = getPlayerActive(room);
 	if (room.playedClueIds.has(questionId)) {
 		return;
 	}
@@ -525,6 +553,7 @@ function applyQuestionSelection(room, questionId) {
 		return;
 	}
 	clearCategoryAutoPickTimer(room);
+	clearBuzzWindow(room);
 	room.questionTimerCount = 6;
 	console.log('QUESTION SELECTED ID: ' + questionId);
 	room.buzzerFlipped = false;
@@ -544,6 +573,10 @@ function applyQuestionSelection(room, questionId) {
 	allPlayersNoAnswer(room);
 	room.curQuestionId = questionId;
 	room.playedClueIds.add(questionId);
+	/* Last clue on the board: end the round after it instead of waiting out the clock. */
+	if (!pickRandomUnplayedClueId(room) && room.roundTimer > 0) {
+		room.roundTimer = 0;
+	}
 	console.log('Question:' + JSON.stringify(room.questions[questionId]));
 	emitPlayers(room.code, 'close category select');
 	emitGame(room.code, 'question reveal', {
@@ -675,6 +708,10 @@ function buildHostSnapshot(room) {
 		questionCount: keys.length,
 		boardRound: boardRound,
 		disputeEnabled: !!room.disputeEnabled,
+		disputeMode: room.disputeMode,
+		aiAvailable: aiJudgeAvailable(),
+		everyoneAnswers: !!room.everyoneAnswers,
+		rotatePicks: !!room.rotatePicks,
 		pendingDispute: room.pendingDispute
 			? {
 					playerName: room.pendingDispute.playerName,
@@ -848,8 +885,86 @@ gameSpc.on('connection', function (socket) {
 			payload === true ||
 			(payload && typeof payload === 'object' && payload.enabled === true);
 		r.disputeEnabled = !!enabled;
-		emitGame(r.code, 'dispute enabled updated', { enabled: r.disputeEnabled });
-		emitPlayers(r.code, 'dispute enabled updated', { enabled: r.disputeEnabled });
+		r.disputeMode =
+			payload && payload.mode === 'ai' && aiJudgeAvailable() ? 'ai' : 'vote';
+		var disputeState = {
+			enabled: r.disputeEnabled,
+			mode: r.disputeMode,
+			aiAvailable: aiJudgeAvailable(),
+		};
+		emitGame(r.code, 'dispute enabled updated', disputeState);
+		emitPlayers(r.code, 'dispute enabled updated', disputeState);
+	});
+
+	socket.on('set everyone answers', function (payload) {
+		var r = getRoomFromSocket(socket);
+		if (!r || r.mode !== 'open') {
+			return;
+		}
+		r.everyoneAnswers = !!(payload && payload.enabled === true);
+		emitGame(r.code, 'everyone answers updated', { enabled: r.everyoneAnswers });
+		emitPlayers(r.code, 'everyone answers updated', { enabled: r.everyoneAnswers });
+	});
+
+	/* Tied for first after Final Jeopardy: sudden-death clue for the tied players. */
+	socket.on('tiebreaker start', function (data) {
+		var r = getRoomFromSocket(socket);
+		if (!r || !r.finalJeopardyCheck || r.phase === 'game-over' || r.allAnswer) {
+			return;
+		}
+		var names = [];
+		(data && Array.isArray(data.players) ? data.players : []).forEach(function (n) {
+			n = String(n || '');
+			if (r.players[n] && names.indexOf(n) === -1) {
+				names.push(n);
+			}
+		});
+		if (names.length < 2) {
+			emitGame(r.code, 'tiebreaker unavailable', { reason: 'players' });
+			return;
+		}
+		var tb = r.tiebreaker || { players: names, attempts: 0 };
+		tb.players = names;
+		if (tb.attempts >= gameplay.MAX_TIEBREAKER_CLUES) {
+			emitGame(r.code, 'tiebreaker unavailable', { reason: 'limit' });
+			return;
+		}
+		var qid = gameplay.findTiebreakerClueId(r.questions, r.playedClueIds);
+		if (!qid) {
+			emitGame(r.code, 'tiebreaker unavailable', { reason: 'no-clues' });
+			return;
+		}
+		tb.attempts++;
+		tb.questionId = qid;
+		tb.winner = null;
+		r.tiebreaker = tb;
+		r.playedClueIds.add(qid);
+		r.phase = 'tiebreaker';
+		var q = r.questions[qid];
+		emitGame(r.code, 'tiebreaker clue', {
+			questionId: qid,
+			category: q._category,
+			question: q._question,
+			players: tb.players,
+			attempt: tb.attempts,
+		});
+		emitPlayers(r.code, 'tiebreaker announced', {
+			players: tb.players,
+			category: q._category,
+			attempt: tb.attempts,
+		});
+	});
+
+	socket.on('tiebreaker read done', function () {
+		var r = getRoomFromSocket(socket);
+		if (!r || !r.tiebreaker || r.allAnswer || r.phase !== 'tiebreaker') {
+			return;
+		}
+		beginAllAnswerPhase(r, {
+			kind: 'tiebreaker',
+			questionId: r.tiebreaker.questionId,
+			participants: r.tiebreaker.players,
+		});
 	});
 
 	socket.on('dispute window expired', function () {
@@ -859,6 +974,9 @@ gameSpc.on('connection', function (socket) {
 		}
 		var pending = r.pendingDispute;
 		r.pendingDispute = null;
+		if (pending.allPlayersAnswered || pending.dailyDouble) {
+			revealClueAnswer(r, pending.questionId);
+		}
 		emitPlayers(r.code, 'dispute window closed', {
 			playerName: pending.playerName,
 			questionId: pending.questionId,
@@ -1136,6 +1254,12 @@ gameSpc.on('connection', function (socket) {
 				? winningPlayerData.standings
 				: [],
 		});
+		var finalScores = contestantNamesInOrder(r).map(function (name) {
+			return { name: name, score: r.players[name].score };
+		});
+		var summary = gameplay.summarizeStats(r.stats, finalScores);
+		emitGame(r.code, 'game stats', summary);
+		emitPlayers(r.code, 'game stats', summary);
 	});
 
 	socket.on('fetch high scores', function () {
@@ -1180,7 +1304,16 @@ gameSpc.on('connection', function (socket) {
 
 	socket.on('start countdown', function (questionId) {
 		var r = getRoomFromSocket(socket);
-		if (!r || !r.clueInProgress || questionId !== r.curQuestionId) {
+		if (!r || !r.clueInProgress || questionId !== r.curQuestionId || r.allAnswer) {
+			return;
+		}
+		var clue = r.questions[questionId];
+		if (r.everyoneAnswers && clue && !clue._dailyDouble) {
+			beginAllAnswerPhase(r, {
+				kind: 'clue',
+				questionId: questionId,
+				participants: contestantNamesInOrder(r),
+			});
 			return;
 		}
 		r.curQuestionId = questionId;
@@ -1216,7 +1349,11 @@ gameSpc.on('connection', function (socket) {
 			return;
 		}
 		console.log('finished all messages dd');
+		var ddClueWasLive = r.clueInProgress;
 		returnToBoardPickerState(r);
+		if (ddClueWasLive) {
+			rotateBoardControlIfNeeded(r);
+		}
 		emitPlayers(r.code, 'active player', {
 			playerName: getPlayerActive(r),
 			correct: false,
@@ -1231,19 +1368,21 @@ gameSpc.on('connection', function (socket) {
 			return;
 		}
 		console.log('Next player should be going...');
+		var correctClueWasLive = r.clueInProgress;
 		returnToBoardPickerState(r);
+		var rotated = correctClueWasLive && rotateBoardControlIfNeeded(r);
 		var gained = !!r.pendingGainedBoardOnCorrect;
 		r.pendingGainedBoardOnCorrect = false;
 		var activeName = getPlayerActive(r);
 		emitPlayers(r.code, 'active player', {
 			playerName: activeName,
-			correct: true,
+			correct: !rotated,
 			newGame: 'no',
 			gainedBoardControl: gained,
 		});
 		emitGame(r.code, 'active player', {
 			playerName: activeName,
-			correct: true,
+			correct: !rotated,
 			gainedBoardControl: gained,
 		});
 	});
@@ -1254,7 +1393,11 @@ gameSpc.on('connection', function (socket) {
 			return;
 		}
 		console.log('Next player should be going...');
+		var wrongClueWasLive = r.clueInProgress;
 		returnToBoardPickerState(r);
+		if (wrongClueWasLive) {
+			rotateBoardControlIfNeeded(r);
+		}
 		emitPlayers(r.code, 'active player', {
 			playerName: getPlayerActive(r),
 			correct: false,
@@ -1270,7 +1413,11 @@ gameSpc.on('connection', function (socket) {
 		}
 		console.log('all messages done buzzed in time out');
 		if (checkIfAllPlayersAnswered(r)) {
+			var timedOutClueWasLive = r.clueInProgress;
 			returnToBoardPickerState(r);
+			if (timedOutClueWasLive) {
+				rotateBoardControlIfNeeded(r);
+			}
 			emitPlayers(r.code, 'active player', {
 				playerName: getPlayerActive(r),
 				correct: false,
@@ -1288,7 +1435,7 @@ gameSpc.on('connection', function (socket) {
 		clearAllRoomTimers(r);
 		emitGame(r.code, 'host game load status', {
 			phase: 'loading',
-			message: 'Loading a new episode…',
+			message: 'Loading a new episode with the same settings: ' + describeRoomSettings(r) + '…',
 		});
 		selectGameForRoom(r, function (returnValue) {
 			if (!returnValue || returnValue.game == null) {
@@ -1302,6 +1449,11 @@ gameSpc.on('connection', function (socket) {
 			}
 			r.pendingGainedBoardOnCorrect = false;
 			r.pendingHostForcedNewGame = false;
+			r.stats = {};
+			r.knewItFor = {};
+			r.tiebreaker = null;
+			r.answerRevealedFor = null;
+			clearDisputeState(r);
 			r.newGameCounter = 0;
 			r.buzzerFlipped = false;
 			r.somecounter = 0;
@@ -1644,42 +1796,60 @@ playerSpc.on('connection', function (socket) {
 		applyQuestionSelection(r, questionId);
 	});
 
-	socket.on('buzzer pressed', function (playerName) {
+	socket.on('buzzer pressed', function (payload) {
 		var r = getRoomFromSocket(socket);
 		if (!r || !socket.contestantName || !r.players[socket.contestantName]) {
 			return;
 		}
-		playerName = socket.contestantName;
-		console.log('BUZZER PRESSED BY: ' + playerName);
+		var playerName = socket.contestantName;
 		if (
 			!r.clueInProgress ||
 			!r.playerBuzzerUnlocked ||
 			r.questionTimerCount <= 0 ||
 			r.finalJeopardyCheck ||
+			r.allAnswer ||
 			!r.questions[r.curQuestionId] ||
 			r.questions[r.curQuestionId]._dailyDouble
 		) {
 			return;
 		}
-		if (!r.buzzerFlipped && r.players[playerName].givenAnswer !== true) {
-			console.log('buzzer pressed inside buzzerflip check: ' + playerName);
-			r.buzzerFlipped = true;
-			r.playerBuzzerUnlocked = false;
-			stopTimer(r.questionTimer);
-			r.buzzedInPlayerName = playerName;
-			r.buzzedInMemberName = socket.memberName || playerName;
-			r.buzzedInClientId = socket.clientId || socket.id;
-			r.phase = 'answering';
-			emitGame(r.code, 'buzzer pressed', {
-				playerName: playerName,
-				memberName: r.buzzedInMemberName,
-				clientId: r.buzzedInClientId,
-				questionId: r.curQuestionId,
-			});
-			r.players[playerName].givenAnswer = true;
-			r.buzzedInTimerCount = Number(r.answerTime);
-			buzzedInBeginCountdown(r);
+		if (r.buzzerFlipped || r.players[playerName].givenAnswer === true) {
+			return;
 		}
+		var now = Date.now();
+		var reported = payload && typeof payload === 'object' ? payload.reactionMs : undefined;
+		var entry = {
+			playerName: playerName,
+			memberName: socket.memberName || playerName,
+			clientId: socket.clientId || socket.id,
+			reactionMs: gameplay.effectiveReactionMs(
+				reported,
+				now - (r.buzzerOpenedAt || now)
+			),
+			arrivedAt: now,
+		};
+		if (!r.buzzWindow || r.buzzWindow.questionId !== r.curQuestionId) {
+			/* First buzz: freeze the clue clock and give slower networks a moment to report in. */
+			clearBuzzWindow(r);
+			stopTimer(r.questionTimer);
+			r.questionTimer = null;
+			r.buzzWindow = {
+				questionId: r.curQuestionId,
+				entries: [],
+				timer: setTimeout(function () {
+					resolveBuzzWindow(r);
+				}, gameplay.BUZZ_WINDOW_MS),
+			};
+		}
+		if (
+			r.buzzWindow.entries.some(function (e) {
+				return e.playerName === playerName;
+			})
+		) {
+			return;
+		}
+		console.log('BUZZ: ' + playerName + ' reaction ' + entry.reactionMs + 'ms');
+		r.buzzWindow.entries.push(entry);
 	});
 
 	socket.on('buzzers opened', function () {
@@ -1688,24 +1858,12 @@ playerSpc.on('connection', function (socket) {
 			!r ||
 			!r.clueInProgress ||
 			!r.playerBuzzerUnlocked ||
+			r.buzzWindow ||
 			r.questionTimerCount <= 0
 		) {
 			return;
 		}
-		console.log('buzzers opened');
-		if (r.questionTimer == null) {
-			console.log('should be initiating timer');
-			r.questionTimer = setInterval(function () {
-				r.questionTimerCount--;
-				emitPlayers(r.code, 'update interval', r.questionTimerCount);
-				emitGame(r.code, 'update interval', r.questionTimerCount);
-				if (r.questionTimerCount <= 0) {
-					console.log('stopping timer.');
-					stopTimer(r.questionTimer);
-					r.questionTimer = null;
-				}
-			}, 1000);
-		}
+		startQuestionTimer(r);
 	});
 
 	socket.on('player no answer final jeopardy', function (playerName) {
@@ -1722,6 +1880,38 @@ playerSpc.on('connection', function (socket) {
 		}
 		playerName = socket.contestantName;
 		scoreMissingFinalJeopardyAnswer(r, playerName);
+	});
+
+	socket.on('dispute vote', function (payload) {
+		var r = getRoomFromSocket(socket);
+		if (!r || !socket.contestantName) {
+			return;
+		}
+		recordDisputeVote(r, socket.contestantName, payload);
+	});
+
+	/* Honor-system "I knew it" while someone else answers — only feeds end-of-game stats. */
+	socket.on('i knew it', function (payload) {
+		var r = getRoomFromSocket(socket);
+		var name = socket.contestantName;
+		if (
+			!r ||
+			!name ||
+			!r.players[name] ||
+			!r.clueInProgress ||
+			!payload ||
+			payload.questionId !== r.curQuestionId ||
+			name === r.buzzedInPlayerName
+		) {
+			return;
+		}
+		var marked = r.knewItFor[r.curQuestionId] || (r.knewItFor[r.curQuestionId] = {});
+		if (marked[name]) {
+			return;
+		}
+		marked[name] = true;
+		ensureStats(r, name).knewIt++;
+		socket.emit('i knew it recorded', { questionId: r.curQuestionId });
 	});
 
 	socket.on('answer dispute', function () {
@@ -1755,6 +1945,10 @@ playerSpc.on('connection', function (socket) {
 			return;
 		}
 		answer.playerName = socket.contestantName;
+		if (r.allAnswer && answer.questionId === r.allAnswer.questionId) {
+			recordAllAnswer(r, socket, answer);
+			return;
+		}
 		if (answer.finalJeopardyCheck) {
 			if (
 				!r.finalJeopardyCheck ||
@@ -1844,6 +2038,9 @@ playerSpc.on('connection', function (socket) {
 				return;
 			}
 			r.dailyDoubleResponderClientId = socket.clientId;
+			if (ddQuestion._baseValue == null) {
+				ddQuestion._baseValue = ddQuestion._value;
+			}
 			ddQuestion._value = ddValidation.wager;
 			r.phase = 'daily-double-answer';
 			emitPlayers(r.code, 'daily double response', {
@@ -1949,6 +2146,7 @@ function clearDisputeState(room) {
 	if (!room) {
 		return;
 	}
+	clearDisputeVote(room);
 	room.pendingDispute = null;
 	room.disputeInProgress = false;
 }
@@ -1956,6 +2154,10 @@ function clearDisputeState(room) {
 function beginAnswerDisputeReview(room) {
 	var pending = room.pendingDispute;
 	if (!pending || room.disputeInProgress) {
+		return;
+	}
+	if (room.disputeMode !== 'ai' || !aiJudgeAvailable()) {
+		startDisputeVote(room);
 		return;
 	}
 	room.pendingDispute = null;
@@ -2004,65 +2206,13 @@ function beginAnswerDisputeReview(room) {
 						(overturned ? 'overturned (correct)' : 'upheld (incorrect)')
 				);
 			}
-
-			if (overturned) {
-				/* Undo incorrect deduction and award the clue value. */
-				player.score += pending.value * 2;
-				var prevBoard = getPlayerActive(room);
-				room.pendingGainedBoardOnCorrect =
-					!prevBoard || prevBoard !== playerName;
-				setPlayerActive(room, player);
-			}
-
-			var resolvedPayload = {
-				playerName: playerName,
-				answer: pending.answer,
-				actualAnswer: pending.actualAnswer,
-				questionId: questionId,
-				correct: overturned,
-				score: player.score,
-				dailyDouble: pending.dailyDouble,
-				dailyDoubleBet: pending.dailyDoubleBet,
-				allPlayersAnswered: pending.allPlayersAnswered,
-			};
-			emitGame(room.code, 'dispute resolved', resolvedPayload);
-			emitPlayers(room.code, 'dispute resolved', {
-				playerName: playerName,
-				answer: pending.answer,
-				questionId: questionId,
-				correct: overturned,
-				score: player.score,
-				dailyDouble: pending.dailyDouble,
-				dailyDoubleBet: pending.dailyDoubleBet,
-				allPlayersAnswered: pending.allPlayersAnswered,
-			});
+			applyDisputeOutcome(room, pending, overturned, null);
 		})
 		.catch(function (err) {
 			console.error('dispute evaluateAnswer failed', err);
 			room.disputeInProgress = false;
 			emitGame(room.code, 'answer ai judging end');
-			var failedPayload = {
-				playerName: playerName,
-				answer: pending.answer,
-				actualAnswer: pending.actualAnswer,
-				questionId: questionId,
-				correct: false,
-				score: player.score,
-				dailyDouble: pending.dailyDouble,
-				dailyDoubleBet: pending.dailyDoubleBet,
-				allPlayersAnswered: pending.allPlayersAnswered,
-			};
-			emitGame(room.code, 'dispute resolved', failedPayload);
-			emitPlayers(room.code, 'dispute resolved', {
-				playerName: playerName,
-				answer: pending.answer,
-				questionId: questionId,
-				correct: false,
-				score: player.score,
-				dailyDouble: pending.dailyDouble,
-				dailyDoubleBet: pending.dailyDoubleBet,
-				allPlayersAnswered: pending.allPlayersAnswered,
-			});
+			applyDisputeOutcome(room, pending, false, null);
 		});
 }
 
@@ -2078,7 +2228,8 @@ function checkAnswerAsync(room, answer, questionId, playerName, finalJeopardy) {
 	var correct = false;
 	/* When disputes are on, reserve OpenAI for the dispute path (heuristic first). */
 	var useAiOnFirstPass =
-		!!config.openaiAnswerJudgeEnabled && !room.disputeEnabled;
+		!!config.openaiAnswerJudgeEnabled &&
+		!(room.disputeEnabled && room.disputeMode === 'ai');
 
 	evaluateAnswer({
 		playerAnswer: answer,
@@ -2146,6 +2297,14 @@ function checkAnswerAsync(room, answer, questionId, playerName, finalJeopardy) {
 			room.players[playerName].score = score;
 
 			if (!finalJeopardy) {
+				var judgedClue = room.questions[questionId];
+				gameplay.recordRuling(ensureStats(room, playerName), {
+					correct: correct,
+					value: judgedClue._dailyDouble ? clueFaceValue(judgedClue) : value,
+					category: judgedClue._category,
+					penalized: true,
+					dailyDouble: !!judgedClue._dailyDouble,
+				});
 				var allAnswered = checkIfAllPlayersAnswered(room);
 				var dailyDouble = room.questions[questionId]._dailyDouble;
 				var disputeAvailable =
@@ -2196,7 +2355,10 @@ function checkAnswerAsync(room, answer, questionId, playerName, finalJeopardy) {
 						playerName: playerName,
 						answer: originalPlayerAnswer,
 						questionId: questionId,
+						mode: room.disputeMode === 'ai' && aiJudgeAvailable() ? 'ai' : 'vote',
 					});
+				} else if (correct || allAnswered || dailyDouble) {
+					revealClueAnswer(room, questionId);
 				}
 			} else {
 				var finalResult = {
@@ -2228,6 +2390,12 @@ function checkAnswerAsync(room, answer, questionId, playerName, finalJeopardy) {
 				if (failedQuestion && failedPlayer) {
 					var failedValue = parseInt(failedQuestion._value, 10) || 0;
 					failedPlayer.score -= failedValue;
+					gameplay.recordRuling(ensureStats(room, playerName), {
+						correct: false,
+						value: failedValue,
+						penalized: true,
+						dailyDouble: !!failedQuestion._dailyDouble,
+					});
 					emitGame(room.code, 'score update', {
 						score: failedPlayer.score,
 						answer: originalPlayerAnswer,
@@ -2571,6 +2739,8 @@ function openTheBuzzer(room) {
 	if (
 		!room ||
 		!room.clueInProgress ||
+		room.playerBuzzerUnlocked ||
+		room.allAnswer ||
 		room.questionTimerCount <= 0 ||
 		!room.questions[room.curQuestionId] ||
 		room.questions[room.curQuestionId]._dailyDouble
@@ -2579,18 +2749,534 @@ function openTheBuzzer(room) {
 	}
 	console.log('should be continuing countdown');
 	room.playerBuzzerUnlocked = true;
+	room.buzzerOpenedAt = Date.now();
 	room.phase = 'buzzing';
 	emitPlayers(room.code, 'open buzzer');
 }
 
 function returnToBoardPickerState(room) {
 	clearCategoryAutoPickTimer(room);
+	clearBuzzWindow(room);
+	if (room.clueInProgress && room.curQuestionId) {
+		revealClueAnswer(room, room.curQuestionId);
+	}
 	clearDisputeState(room);
 	room.clueInProgress = false;
 	room.categorySelectOpen = false;
 	room.playerBuzzerUnlocked = false;
 	room.answerEvaluationInProgress = false;
 	room.phase = 'between-clues';
+}
+
+/* ===================== Gameplay: fair buzzing, everyone answers, disputes, stats ===================== */
+
+var ALL_ANSWER_GRACE_MS = 1200;
+
+function aiJudgeAvailable() {
+	return (
+		!!config.openaiAnswerJudgeEnabled &&
+		!!String(config.openaiApiKey || '').trim()
+	);
+}
+
+function contestantNamesInOrder(room) {
+	return room.playerJoinOrder.filter(function (name) {
+		return !!room.players[name];
+	});
+}
+
+function contestantIsOnline(room, name) {
+	return Object.keys(room.onlineClientIds).some(function (clientId) {
+		return room.onlineClientIds[clientId] === name;
+	});
+}
+
+function ensureStats(room, name) {
+	if (!room.stats) {
+		room.stats = {};
+	}
+	if (!room.stats[name]) {
+		room.stats[name] = gameplay.createPlayerStats();
+	}
+	return room.stats[name];
+}
+
+/** Printed board value (Daily Doubles keep it in _baseValue once a wager replaces _value). */
+function clueFaceValue(question) {
+	if (!question) {
+		return 0;
+	}
+	var v = question._baseValue != null ? question._baseValue : question._value;
+	return parseInt(v, 10) || 0;
+}
+
+function describeRoomSettings(room) {
+	var decades = { '80s': '1980s', '90s': '1990s', '00s': '2000s', '10s': '2010s', '20s': '2020s' };
+	var episode = room.episodeFilter && room.episodeFilter !== 'any' ? room.episodeFilter + ' episodes' : 'any episode';
+	return (decades[room.decade] || room.decade) + ' · ' + episode + ' · ' + room.answerTime + 's to answer';
+}
+
+/** Send the correct response to every phone once the clue can no longer be answered. */
+function revealClueAnswer(room, questionId) {
+	var q = room && room.questions[questionId];
+	if (!q || questionId === 'FJ_0_0' || room.answerRevealedFor === questionId) {
+		return;
+	}
+	room.answerRevealedFor = questionId;
+	emitPlayers(room.code, 'clue answer reveal', {
+		questionId: questionId,
+		answer: q._answer,
+		category: q._category,
+	});
+}
+
+function clearBuzzWindow(room) {
+	if (room && room.buzzWindow) {
+		clearTimeout(room.buzzWindow.timer);
+		room.buzzWindow = null;
+	}
+}
+
+function resolveBuzzWindow(room) {
+	var win = room.buzzWindow;
+	room.buzzWindow = null;
+	if (
+		!win ||
+		!room.clueInProgress ||
+		room.curQuestionId !== win.questionId ||
+		room.buzzerFlipped ||
+		!room.questions[room.curQuestionId]
+	) {
+		return;
+	}
+	var pick = gameplay.pickBuzzWinner(win.entries);
+	if (!pick || !room.players[pick.winner.playerName]) {
+		return;
+	}
+	win.entries.forEach(function (e) {
+		gameplay.recordBuzz(ensureStats(room, e.playerName), e.reactionMs);
+	});
+	var winner = pick.winner;
+	room.buzzerFlipped = true;
+	room.playerBuzzerUnlocked = false;
+	stopTimer(room.questionTimer);
+	room.questionTimer = null;
+	room.buzzedInPlayerName = winner.playerName;
+	room.buzzedInMemberName = winner.memberName || winner.playerName;
+	room.buzzedInClientId = winner.clientId;
+	room.phase = 'answering';
+	emitGame(room.code, 'buzzer pressed', {
+		playerName: winner.playerName,
+		memberName: room.buzzedInMemberName,
+		clientId: room.buzzedInClientId,
+		questionId: room.curQuestionId,
+		reactionMs: winner.reactionMs,
+		marginMs: pick.marginMs,
+	});
+	room.players[winner.playerName].givenAnswer = true;
+	room.buzzedInTimerCount = Number(room.answerTime);
+	buzzedInBeginCountdown(room);
+}
+
+/* ---------- Everyone answers (Open mode) and tiebreakers ---------- */
+
+function clearAllAnswer(room) {
+	var aa = room && room.allAnswer;
+	if (!aa) {
+		return;
+	}
+	clearInterval(aa.timer);
+	clearTimeout(aa.graceTimer);
+	room.allAnswer = null;
+}
+
+function beginAllAnswerPhase(room, opts) {
+	var q = room.questions[opts.questionId];
+	if (!q || !opts.participants || !opts.participants.length) {
+		return;
+	}
+	clearAllAnswer(room);
+	clearBuzzWindow(room);
+	var seconds = Math.max(5, parseInt(room.answerTime, 10) || 20);
+	room.phase = 'all-answer';
+	room.playerBuzzerUnlocked = false;
+	var aa = {
+		kind: opts.kind,
+		questionId: opts.questionId,
+		participants: opts.participants.slice(),
+		answers: {},
+		openedAt: Date.now(),
+		seconds: seconds,
+		remaining: seconds,
+		open: true,
+		timer: null,
+		graceTimer: null,
+	};
+	room.allAnswer = aa;
+	var payload = {
+		kind: aa.kind,
+		questionId: aa.questionId,
+		question: q._question,
+		category: q._category,
+		value: q._value,
+		seconds: seconds,
+		participants: aa.participants,
+	};
+	emitPlayers(room.code, 'all answer open', payload);
+	emitGame(room.code, 'all answer open', payload);
+	aa.timer = setInterval(function () {
+		if (room.allAnswer !== aa || !aa.open) {
+			clearInterval(aa.timer);
+			return;
+		}
+		aa.remaining--;
+		var tick = {
+			questionId: aa.questionId,
+			remaining: Math.max(0, aa.remaining),
+			total: aa.seconds,
+		};
+		emitPlayers(room.code, 'all answer interval', tick);
+		emitGame(room.code, 'all answer interval', tick);
+		if (aa.remaining <= 0) {
+			clearInterval(aa.timer);
+			aa.timer = null;
+			/* Short grace so answers auto-submitted at 0 still count. */
+			aa.graceTimer = setTimeout(function () {
+				finishAllAnswerPhase(room);
+			}, ALL_ANSWER_GRACE_MS);
+		}
+	}, 1000);
+}
+
+function recordAllAnswer(room, socket, answer) {
+	var aa = room.allAnswer;
+	var name = socket.contestantName;
+	if (!aa || !aa.open || aa.participants.indexOf(name) === -1 || aa.answers[name]) {
+		return;
+	}
+	var now = Date.now();
+	aa.answers[name] = {
+		answer: String(answer.answer || '').trim().slice(0, 500),
+		memberName: socket.memberName || name,
+		clientId: socket.clientId,
+		elapsedMs: gameplay.effectiveReactionMs(answer.elapsedMs, now - aa.openedAt),
+	};
+	emitPlayers(room.code, 'all answer locked', {
+		playerName: name,
+		clientId: socket.clientId,
+		questionId: aa.questionId,
+	});
+	var received = Object.keys(aa.answers).length;
+	emitGame(room.code, 'all answer progress', {
+		received: received,
+		needed: aa.participants.length,
+		playerName: name,
+	});
+	if (received >= aa.participants.length) {
+		finishAllAnswerPhase(room);
+	}
+}
+
+function finishAllAnswerPhase(room) {
+	var aa = room.allAnswer;
+	if (!aa || !aa.open) {
+		return;
+	}
+	aa.open = false;
+	clearInterval(aa.timer);
+	clearTimeout(aa.graceTimer);
+	aa.timer = null;
+	aa.graceTimer = null;
+	var q = room.questions[aa.questionId];
+	if (!q) {
+		room.allAnswer = null;
+		return;
+	}
+	var scoring = aa.kind === 'clue';
+	room.phase = 'all-answer-judging';
+	room.answerEvaluationInProgress = true;
+	emitGame(room.code, 'all answer judging', { questionId: aa.questionId, kind: aa.kind });
+	var evaluations = aa.participants.map(function (name) {
+		var a = aa.answers[name];
+		if (!a || !a.answer) {
+			return Promise.resolve({
+				playerName: name,
+				memberName: a ? a.memberName : name,
+				answer: '',
+				answered: false,
+				correct: false,
+				elapsedMs: 0,
+			});
+		}
+		return evaluateAnswer({
+			playerAnswer: a.answer,
+			canonicalAnswer: q._answer,
+			clueText: q._question,
+			lastNameFilePath: lastNameFile,
+			aiEnabled: !!config.openaiAnswerJudgeEnabled,
+			openaiApiKey: config.openaiApiKey,
+			openaiModel: config.openaiModel,
+		})
+			.catch(function (err) {
+				console.error('everyone-answers evaluateAnswer failed', err);
+				return { correct: false };
+			})
+			.then(function (result) {
+				return {
+					playerName: name,
+					memberName: a.memberName,
+					answer: a.answer.toUpperCase(),
+					answered: true,
+					correct: !!(result && result.correct),
+					elapsedMs: a.elapsedMs,
+				};
+			});
+	});
+	Promise.all(evaluations).then(function (entries) {
+		if (room.allAnswer !== aa) {
+			return; /* room was reset while judging */
+		}
+		room.allAnswer = null;
+		room.answerEvaluationInProgress = false;
+		var scored = gameplay.scoreEveryoneAnswers(entries, q._value, { scoring: scoring });
+		scored.results.forEach(function (r) {
+			var player = room.players[r.playerName];
+			if (!player) {
+				return;
+			}
+			if (scoring) {
+				player.score += r.delta;
+				player.givenAnswer = true;
+				if (r.answered) {
+					gameplay.recordRuling(ensureStats(room, r.playerName), {
+						correct: r.correct,
+						value: q._value,
+						category: q._category,
+						penalized: false,
+					});
+				}
+			}
+			r.score = player.score;
+		});
+		if (scoring) {
+			if (scored.fastestPlayerName && room.players[scored.fastestPlayerName]) {
+				var prevBoard = getPlayerActive(room);
+				room.pendingGainedBoardOnCorrect = prevBoard !== scored.fastestPlayerName;
+				setPlayerActive(room, room.players[scored.fastestPlayerName]);
+			} else {
+				room.pendingGainedBoardOnCorrect = false;
+			}
+			room.phase = 'all-answer-results';
+			room.answerRevealedFor = aa.questionId;
+		} else {
+			room.phase = 'tiebreaker-result';
+			if (room.tiebreaker) {
+				room.tiebreaker.winner = scored.fastestPlayerName;
+			}
+		}
+		var payload = {
+			kind: aa.kind,
+			questionId: aa.questionId,
+			actualAnswer: q._answer,
+			category: q._category,
+			value: q._value,
+			bonus: scored.bonus,
+			fastestPlayerName: scored.fastestPlayerName,
+			attempt: room.tiebreaker ? room.tiebreaker.attempts : 0,
+			maxAttempts: gameplay.MAX_TIEBREAKER_CLUES,
+			results: scored.results.map(function (r) {
+				return {
+					playerName: r.playerName,
+					memberName: r.memberName,
+					answer: r.answer,
+					answered: r.answered,
+					correct: r.correct,
+					delta: r.delta,
+					score: r.score,
+					fastest: r.fastest,
+					elapsedMs: r.answered ? r.elapsedMs : null,
+				};
+			}),
+		};
+		emitGame(room.code, 'all answer results', payload);
+		emitPlayers(room.code, 'all answer results', payload);
+	});
+}
+
+/* ---------- Board control rotation (Open mode) ---------- */
+
+function rotateBoardControlIfNeeded(room) {
+	if (!room.rotatePicks) {
+		return false;
+	}
+	var next = gameplay.nextPickerInRotation(
+		room.playerJoinOrder,
+		room.clueChooser || getPlayerActive(room),
+		room.players
+	);
+	if (!next || !room.players[next]) {
+		return false;
+	}
+	setPlayerActive(room, room.players[next]);
+	room.pendingGainedBoardOnCorrect = false;
+	return true;
+}
+
+/* ---------- Disputes settled by the other players ---------- */
+
+function clearDisputeVote(room) {
+	if (room && room.disputeVote) {
+		clearTimeout(room.disputeVote.timer);
+		room.disputeVote = null;
+	}
+}
+
+function startDisputeVote(room) {
+	var pending = room.pendingDispute;
+	if (!pending || room.disputeInProgress) {
+		return;
+	}
+	room.pendingDispute = null;
+	room.disputeInProgress = true;
+	var voters = contestantNamesInOrder(room).filter(function (name) {
+		return name !== pending.playerName && contestantIsOnline(room, name);
+	});
+	var startedPayload = {
+		playerName: pending.playerName,
+		answer: pending.answer,
+		questionId: pending.questionId,
+		mode: 'vote',
+		needed: voters.length,
+	};
+	emitGame(room.code, 'answer dispute started', startedPayload);
+	emitPlayers(room.code, 'answer dispute started', startedPayload);
+	if (!voters.length) {
+		room.disputeInProgress = false;
+		applyDisputeOutcome(room, pending, false, { accept: 0, reject: 0 });
+		return;
+	}
+	room.disputeVote = {
+		pending: pending,
+		voters: voters,
+		votes: {},
+		timer: setTimeout(function () {
+			finishDisputeVote(room);
+		}, gameplay.DISPUTE_VOTE_SECONDS * 1000),
+	};
+	emitPlayers(room.code, 'dispute vote open', {
+		playerName: pending.playerName,
+		answer: pending.answer,
+		actualAnswer: pending.actualAnswer,
+		questionId: pending.questionId,
+		voters: voters,
+		seconds: gameplay.DISPUTE_VOTE_SECONDS,
+	});
+}
+
+function recordDisputeVote(room, voterName, payload) {
+	var dv = room.disputeVote;
+	if (
+		!dv ||
+		!payload ||
+		payload.questionId !== dv.pending.questionId ||
+		dv.voters.indexOf(voterName) === -1 ||
+		Object.prototype.hasOwnProperty.call(dv.votes, voterName)
+	) {
+		return;
+	}
+	dv.votes[voterName] = payload.accept === true;
+	var received = Object.keys(dv.votes).length;
+	emitGame(room.code, 'dispute vote progress', {
+		received: received,
+		needed: dv.voters.length,
+	});
+	if (received >= dv.voters.length) {
+		finishDisputeVote(room);
+	}
+}
+
+function finishDisputeVote(room) {
+	var dv = room.disputeVote;
+	if (!dv) {
+		return;
+	}
+	clearDisputeVote(room);
+	room.disputeInProgress = false;
+	var tally = gameplay.tallyDisputeVotes(dv.votes);
+	emitPlayers(room.code, 'dispute vote closed', { questionId: dv.pending.questionId });
+	if (!tally.overturned && !dv.pending.allPlayersAnswered && !dv.pending.dailyDouble) {
+		/* The voters were shown the official answer, so the clue cannot reopen for them. */
+		dv.pending.allPlayersAnswered = true;
+		for (var name in room.players) {
+			room.players[name].givenAnswer = true;
+		}
+	}
+	applyDisputeOutcome(room, dv.pending, tally.overturned, {
+		accept: tally.accept,
+		reject: tally.reject,
+	});
+}
+
+/** Shared by AI review and player votes. */
+function applyDisputeOutcome(room, pending, overturned, votes) {
+	var playerName = pending.playerName;
+	var questionId = pending.questionId;
+	var question = room.questions[questionId];
+	var player = room.players[playerName];
+	if (!question || !player) {
+		return;
+	}
+	if (overturned) {
+		/* Undo incorrect deduction and award the clue value. */
+		player.score += pending.value * 2;
+		var prevBoard = getPlayerActive(room);
+		room.pendingGainedBoardOnCorrect = !prevBoard || prevBoard !== playerName;
+		setPlayerActive(room, player);
+		gameplay.overturnRuling(ensureStats(room, playerName), {
+			value: pending.dailyDouble ? clueFaceValue(question) : pending.value,
+			penalized: true,
+			dailyDouble: !!pending.dailyDouble,
+			category: question._category,
+		});
+	}
+	var resolvedPayload = {
+		playerName: playerName,
+		answer: pending.answer,
+		actualAnswer: pending.actualAnswer,
+		questionId: questionId,
+		correct: overturned,
+		score: player.score,
+		dailyDouble: pending.dailyDouble,
+		dailyDoubleBet: pending.dailyDoubleBet,
+		allPlayersAnswered: pending.allPlayersAnswered,
+		votes: votes || null,
+	};
+	emitGame(room.code, 'dispute resolved', resolvedPayload);
+	emitPlayers(room.code, 'dispute resolved', {
+		playerName: playerName,
+		answer: pending.answer,
+		questionId: questionId,
+		correct: overturned,
+		score: player.score,
+		dailyDouble: pending.dailyDouble,
+		dailyDoubleBet: pending.dailyDoubleBet,
+		allPlayersAnswered: pending.allPlayersAnswered,
+		votes: votes || null,
+	});
+	if (overturned || pending.allPlayersAnswered || pending.dailyDouble) {
+		revealClueAnswer(room, questionId);
+	}
+}
+
+/** Round clock stands still while an answer is being judged or disputed. */
+function roundClockPaused(room) {
+	return (
+		!!room.answerEvaluationInProgress ||
+		!!room.disputeInProgress ||
+		!!room.pendingDispute ||
+		!!room.disputeVote ||
+		room.phase === 'all-answer-judging'
+	);
 }
 
 function sendPlayerReconnectState(socket, name, room) {
@@ -2648,6 +3334,20 @@ function sendPlayerReconnectState(socket, name, room) {
 		payload['player-buzzer-unlocked'] = room.playerBuzzerUnlocked;
 		payload['buzzed-in-timer-count'] = room.buzzedInTimerCount;
 	}
+	var aa = room.allAnswer;
+	if (aa && aa.open && aa.participants.indexOf(name) !== -1 && room.questions[aa.questionId]) {
+		payload['all-answer'] = {
+			kind: aa.kind,
+			questionId: aa.questionId,
+			question: room.questions[aa.questionId]._question,
+			category: room.questions[aa.questionId]._category,
+			seconds: aa.seconds,
+			remaining: Math.max(0, aa.remaining),
+			participants: aa.participants,
+			submitted: !!aa.answers[name],
+		};
+	}
+	payload['everyone-answers'] = !!room.everyoneAnswers;
 	socket.emit('update-state-reload', payload);
 }	
 
@@ -2678,18 +3378,26 @@ function changeActivePlayerNewRound(room) {
 }
 
 function questionBeginCountdown(room) {
-	if (room.questionTimer == null) {
-		room.questionTimer = setInterval(function () {
-			room.questionTimerCount--;
-			emitPlayers(room.code, 'update interval', room.questionTimerCount);
-			emitGame(room.code, 'update interval', room.questionTimerCount);
-			if (room.questionTimerCount <= 0) {
-				console.log('stopping timer.');
-				stopTimer(room.questionTimer);
-				room.questionTimer = null;
-			}
-		}, 1000);
+	startQuestionTimer(room);
+}
+
+/** Seconds left to buzz on the current clue. Reaching zero with nobody buzzed ends the clue. */
+function startQuestionTimer(room) {
+	if (room.questionTimer != null) {
+		return;
 	}
+	room.questionTimer = setInterval(function () {
+		room.questionTimerCount--;
+		emitPlayers(room.code, 'update interval', room.questionTimerCount);
+		emitGame(room.code, 'update interval', room.questionTimerCount);
+		if (room.questionTimerCount <= 0) {
+			stopTimer(room.questionTimer);
+			room.questionTimer = null;
+			if (!room.buzzerFlipped && !room.buzzWindow) {
+				revealClueAnswer(room, room.curQuestionId);
+			}
+		}
+	}, 1000);
 }
 
 function questionContinueCountdown(room) {
@@ -2706,6 +3414,7 @@ function questionTimesUp(room) {
 	room.questionTimer = null;
 	emitPlayers(room.code, 'question disappear', room.curQuestionId);
 	returnToBoardPickerState(room);
+	rotateBoardControlIfNeeded(room);
 	emitPlayers(room.code, 'active player', {
 		playerName: getPlayerActive(room),
 		correct: false,
@@ -2805,7 +3514,7 @@ var VALID_OPTION_DECADES = {
 	'10s': true,
 	'20s': true,
 };
-var VALID_OPTION_ANSWER_TIMES = { '15': true, '20': true, '30': true };
+var VALID_OPTION_ANSWER_TIMES = { '8': true, '15': true, '20': true, '30': true };
 var VALID_EPISODE_FILTERS = {
 	any: true,
 	kids: true,
@@ -2880,6 +3589,9 @@ function finalizeGameOptionsVotes(room, reason) {
 		tallyMajorityOrNull(room.optionVotes, 'episodeFilter') || 'any';
 	room.hostGameOptionsSelected = true;
 	room.phase = 'loading';
+	room.stats = {};
+	room.knewItFor = {};
+	room.tiebreaker = null;
 	var received = objectLength(room.optionVotes);
 	room.optionVotes = {};
 	var loadMsg =
@@ -3257,6 +3969,14 @@ function buzzedInTimesUp(room) {
 	room.buzzerFlipped = false;
 	var value = room.questions[room.curQuestionId]._value;
 	room.players[room.buzzedInPlayerName].score -= value;
+	gameplay.recordRuling(ensureStats(room, room.buzzedInPlayerName), {
+		correct: false,
+		value: value,
+		penalized: true,
+	});
+	if (checkIfAllPlayersAnswered(room)) {
+		revealClueAnswer(room, room.curQuestionId);
+	}
 
 	emitPlayers(room.code, 'buzzed in times up', {
 		dailyDouble: room.questions[room.curQuestionId].dailyDouble,
@@ -3305,6 +4025,13 @@ function dailyDoubleTimesUp(room) {
 	var value = room.questions[room.curQuestionId]._value;
 	var activeName = getPlayerActive(room);
 	room.players[activeName].score -= value;
+	gameplay.recordRuling(ensureStats(room, activeName), {
+		correct: false,
+		value: value,
+		penalized: true,
+		dailyDouble: true,
+	});
+	revealClueAnswer(room, room.curQuestionId);
 
 	emitPlayers(room.code, 'buzzed in times up', {
 		dailyDouble: true,
@@ -3346,6 +4073,9 @@ function setRoundTimer(room) {
 			if (!room.isSecondRound) {
 				room.isSecondRound = true;
 			}
+			return;
+		}
+		if (roundClockPaused(room)) {
 			return;
 		}
 		room.roundTimer--;

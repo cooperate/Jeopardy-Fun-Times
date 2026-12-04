@@ -275,6 +275,13 @@
 	if (typeof global.addEventListener === 'function') {
 		global.addEventListener('resize', onResize);
 	}
+	// Korinna is wider than the fallback font: re-measure once it has loaded.
+	if (typeof document !== 'undefined' && document.fonts && document.fonts.ready) {
+		document.fonts.ready.then(onResize);
+		if (typeof document.fonts.addEventListener === 'function') {
+			document.fonts.addEventListener('loadingdone', onResize);
+		}
+	}
 
 	global.fitJeopardyCategoryHeaders = fitJeopardyCategoryHeaders;
 	global.fitJeopardyTextInContainer = fitTwoLineText;

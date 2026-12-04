@@ -1,19 +1,19 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 	<title>
 		Player Field
 	</title>
 	<meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, shrink-to-fit=no">
-    <meta name="theme-color" content="#000000">
+    <meta name="theme-color" content="#082866">
 	<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 	<link rel="stylesheet" type="text/css" href="/css/style.css" >
 	<link rel="stylesheet" type="text/css" href="/css/input_name.css" >
 	<link rel="stylesheet" href="/css/simple_modal.css">
 	<link rel="stylesheet" href="/css/custom_radio.css">
 </head>
-<body class="player-page">
+<body class="player-page theme-page">
 	<div id="player_connection_status" class="player-connection-status player-connection-status--connecting" role="status" aria-live="polite">
 		<span class="player-connection-status__dot" aria-hidden="true"></span>
 		<span id="player_connection_status_text">Connecting…</span>
@@ -24,6 +24,7 @@
 	    <h2 id="vote_heading_time">Vote: answer time</h2>
 	    <p class="game_options__field">
 	      <select id="vote_select_time" class="game_options__select" aria-labelledby="vote_heading_time">
+	        <option value="8">8 seconds (speed round)</option>
 	        <option value="15">15 seconds</option>
 	        <option value="20" selected>20 seconds</option>
 	        <option value="30">30 seconds</option>
@@ -52,12 +53,12 @@
 	      </select>
 	    </p>
 	    <p id="vote_feedback" class="game_options__feedback" role="status" aria-live="polite" hidden></p>
-	    <button type="button" class="fancy_button bg-gradient1" id="options_accept">OK</button>
+	    <button type="button" class="fancy_button" id="options_accept">OK</button>
 	  </div>
 	</div>
 	<div class="restart">
 		<form id="restart_game" action="">
-			<button class="fancy_button bg-gradient1" id="restart_btn">Play Again!</button>
+			<button class="fancy_button" id="restart_btn">Play Again!</button>
 		</form>
 	</div>
 	<div id="login_container">
@@ -65,10 +66,9 @@
 			<p id="player_mode_label" class="player-mode-label">Loading room…</p>
 			<div class="wrap-label">
 		     <label for="login_name">Your Name</label>
-		     <p class="login-name-pen-icon" aria-hidden="true"></p>
 		  </div>
 			<form id="player_login" action="">
-				<input id="login_name" autocomplete="name" maxlength="24" />
+				<input id="login_name" autocomplete="nickname" autocapitalize="words" maxlength="24" enterkeyhint="go" placeholder="e.g. Alex" />
 				<fieldset id="team_name_field" class="team-name-field" hidden>
 					<legend>Choose Your Team</legend>
 					<p id="team_name_hint">Join an open team or create a new Namor-generated team.</p>
@@ -82,15 +82,20 @@
 					<input id="login_team_create" type="hidden" value="false" />
 					<p id="team_selection_status" class="team-selection-status" role="status" aria-live="polite">Select a team to continue.</p>
 				</fieldset>
-				<button class="fancy_button bg-gradient1" id="join_btn">Join Game!</button>
+				<button class="fancy_button" id="join_btn">Join Game!</button>
 			</form>
 		</div>
 	</div>
 	<div id="message_overlay" role="status" aria-live="polite" aria-atomic="true">
-		<img src="/game-media/images/jeopardy-logo.png" id="message_overlay_logo">
+		<img src="/game-media/images/jeopardy-logo.png" id="message_overlay_logo" alt="Jeopardy!">
 	</div>
 	<!-- Outside .player_field so it can stack above #message_overlay (parent z-index 96 trapped the old placement). -->
 	<button type="button" id="dispute_btn" class="dispute_btn" hidden>Dispute</button>
+	<button type="button" id="knew_it_btn" class="knew-it-btn" hidden>I knew it!</button>
+	<div id="answer_reveal_toast" class="answer-reveal-toast" role="status" aria-live="polite" hidden>
+		<span class="answer-reveal-toast__label">Correct response</span>
+		<strong id="answer_reveal_text"></strong>
+	</div>
 	<div class = "player_field">
 		<div class = "player_field_container">
 			<div class = "player_question">
@@ -98,9 +103,10 @@
 					<h2 id="question_revealed" aria-live="polite"> Your Question Will Appear Here </h2>
 				</div>
 			</div>
-			<div class= "player_buzzer">	
+			<div class="player_buzzer player_buzzer--waiting">	
 				<p id="player_buzzer_status" class="player-buzzer-status" aria-live="polite">WAITING FOR CLUE</p>
-				<button class="buzzer" type="button" aria-describedby="player_buzzer_status">WAIT</button>
+				<button class="buzzer" type="button" aria-describedby="player_buzzer_status" aria-keyshortcuts="Space">WAIT</button>
+				<p class="player-buzzer-hint">Tip: on a keyboard, press <kbd>Space</kbd> to buzz.</p>
 			</div>
 			<div id="player_dispute_review" class="player-dispute-review player-dispute-review--hidden" aria-live="polite" aria-hidden="true" role="status">
 				<p id="player_dispute_review_text">Answer is in dispute, waiting for review team to process…</p>
@@ -111,7 +117,7 @@
 					<form id="answer_submit" class="player_answer_form" action="">
 						<div class="player_answer_input_row">
 							<label for="answer_field" class="visually-hidden">Your answer</label>
-							<input id="answer_field" autocomplete="off" placeholder="What is..." aria-label="Your answer"/>
+							<input id="answer_field" autocomplete="off" enterkeyhint="send" placeholder="What is..." aria-label="Your answer"/>
 						</div>
 						<div class="player_answer_actions">
 							<button type="submit" id="answer_btn">Submit</button>
@@ -126,17 +132,13 @@
 			<div class = "player_bet_field">
 				<form id="bet_submit" action="">
 		      		<label for="bet_field" class="visually-hidden">Your wager</label>
-		      		<input id="bet_field" autocomplete="off" placeholder="Enter your wager." aria-label="Your wager"/><button id="bet_btn">Make Wager</button>
+		      		<input id="bet_field" autocomplete="off" inputmode="numeric" enterkeyhint="done" placeholder="Enter your wager." aria-label="Your wager"/><button id="bet_btn">Make Wager</button>
 		    	</form>
 			</div>
 			<div class = "player_timer">
-				<table id="timer_table" cellspacing="0">
-				<tr>
-					<td class="timer_cell_5">&nbsp;</td><td class="timer_cell_4">&nbsp;</td><td class="timer_cell_3">&nbsp;</td><td class="timer_cell_2">&nbsp;</td>
-					<td class="timer_cell_1">&nbsp;</td>
-					<td class="timer_cell_2">&nbsp;</td><td class="timer_cell_3">&nbsp;</td><td class="timer_cell_4">&nbsp;</td><td class="timer_cell_5">&nbsp;</td>
-				</tr>
-				</table>
+				<div id="answer_timer_bar" class="answer-timer" role="progressbar" aria-label="Time left to answer" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+					<div class="answer-timer__fill"></div>
+				</div>
 			</div>
 			<div class = "player_field_info">
 			</div>
@@ -149,9 +151,7 @@
 	<script src="/socket.io/socket.io.js"></script>
 	<script src="/javascript/libraries/jquery-3.7.1.min.js"></script>
 	<script src="/javascript/libraries/simple_modal.js"></script>
-    <script src="/javascript/libraries/transit.min.js"></script>
 	<script src="/javascript/board_category_headers.js"></script>
 	<script src="/javascript/pages/player_field.js"></script>
-	<script src="/javascript/libraries/gradients.js"></script>
 </body>
 </html>

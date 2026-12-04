@@ -53,6 +53,7 @@
 }
 
 .simple-modal__text {
+  white-space: pre-line;
   margin: 0 0 0.85rem;
   font-size: 0.95rem;
   line-height: 1.45;

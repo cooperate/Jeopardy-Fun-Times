@@ -11,6 +11,7 @@ HTML, BODY {
   text-align:center;
   color:white;
   position:fixed;
+  background: var(--jeo-bg, #082866);
 }
 
 #game_intro h2{
@@ -310,8 +311,11 @@ body.host-board-active .host-start-setup-btn {
   display: none !important;
 }
 body.host-board-active .host-dispute-toggle {
-  top: 14px;
+  top: auto;
+  bottom: 10px;
   left: 14px;
+  opacity: 0.55;
+  transition: opacity 0.15s ease;
 }
 
 /* Host: who has connected (visible on intro before the board loads; updates after refresh) */
@@ -527,4 +531,177 @@ body.host-board-active .host-dispute-toggle {
 .host-game-load-status--error {
   color: #ffcdd2;
   border-color: rgba(239, 83, 80, 0.5);
+}
+/* ---------- Everyone-answers toggle (Open mode) ---------- */
+.host-everyone-toggle {
+  left: 540px;
+}
+body.host-board-active .host-everyone-toggle {
+  left: 200px;
+}
+body.host-board-active .host-dispute-toggle:hover,
+body.host-board-active .host-dispute-toggle:focus-visible {
+  opacity: 1;
+}
+.host-everyone-toggle[hidden] {
+  display: none !important;
+}
+
+/* ---------- Ruling card: what was typed next to the official answer ---------- */
+#message_overlay .ruling-card,
+#message_overlay .all-answer-board,
+#message_overlay .game-stats-board,
+#message_overlay .tiebreaker-card {
+  box-sizing: border-box;
+  width: min(92%, 1100px);
+  max-height: 92%;
+  overflow: auto;
+  padding: clamp(18px, 3vw, 40px);
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-radius: 18px;
+  background: rgba(3, 11, 38, 0.82);
+  color: #fff;
+  font-family: 'Korinna', sans-serif;
+  text-align: center;
+  text-shadow: none;
+}
+.ruling-card p,
+.all-answer-board p,
+.game-stats-board p,
+.tiebreaker-card p {
+  margin: 0;
+}
+.ruling-card__who {
+  font-size: clamp(20px, 2.4vw, 34px);
+  color: #d7e6ff;
+}
+.ruling-card__given {
+  margin: 10px 0 16px !important;
+  font-size: clamp(38px, 5.5vw, 84px);
+  line-height: 1.05;
+  overflow-wrap: anywhere;
+}
+.ruling-card__given--none {
+  color: rgba(255, 255, 255, 0.55);
+  font-style: italic;
+}
+.ruling-card__verdict {
+  display: inline-block;
+  padding: 6px 22px;
+  border-radius: 999px;
+  font-size: clamp(22px, 2.8vw, 40px);
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.ruling-card--correct .ruling-card__verdict {
+  background: #1b7a34;
+}
+.ruling-card--incorrect .ruling-card__verdict {
+  background: #a3221b;
+}
+.ruling-card__official,
+.all-answer-board__official {
+  margin-top: 20px !important;
+  font-size: clamp(26px, 3.4vw, 52px);
+  color: #ffea00;
+}
+.ruling-card__official span,
+.all-answer-board__official span {
+  display: block;
+  margin-bottom: 4px;
+  color: #d7e6ff;
+  font-size: clamp(14px, 1.3vw, 20px);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.ruling-card__note {
+  margin-top: 16px !important;
+  color: #d7e6ff;
+  font-size: clamp(16px, 1.6vw, 24px);
+}
+
+/* ---------- Everyone-answers / tiebreaker results ---------- */
+.all-answer-board__title,
+.game-stats-board__title,
+.tiebreaker-card__eyebrow {
+  color: #ffea00;
+  font-size: clamp(16px, 1.6vw, 24px);
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.all-answer-board table,
+.game-stats-board table {
+  width: 100%;
+  margin-top: 18px;
+  border-collapse: collapse;
+  font-size: clamp(16px, 1.9vw, 30px);
+}
+.all-answer-board th,
+.all-answer-board td,
+.game-stats-board th,
+.game-stats-board td {
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.all-answer-board tr.is-correct th,
+.all-answer-board tr.is-correct td {
+  color: #9be7a8;
+}
+.all-answer-board tr.is-wrong td:not(.all-answer-board__answer) {
+  color: #ff9c94;
+}
+.all-answer-board tr.is-blank {
+  opacity: 0.6;
+}
+.all-answer-board__delta {
+  color: #ffea00 !important;
+  text-align: right !important;
+  white-space: nowrap;
+}
+.all-answer-board .muted,
+.game-stats-board .muted {
+  opacity: 0.6;
+  font-style: italic;
+}
+
+/* ---------- End-of-game stats ---------- */
+.game-stats-board table {
+  font-size: clamp(13px, 1.45vw, 24px);
+}
+.game-stats-board thead th {
+  color: #d7e6ff;
+  font-size: 0.75em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* ---------- Tiebreaker ---------- */
+.tiebreaker-card__players {
+  margin: 12px 0 !important;
+  font-size: clamp(30px, 4.5vw, 70px);
+}
+.tiebreaker-card__category {
+  margin: 14px 0 !important;
+  color: #ffea00;
+  font-size: clamp(24px, 3vw, 44px);
+  text-transform: uppercase;
+}
+.tiebreaker-card__clue {
+  font-size: clamp(28px, 3.6vw, 58px);
+  line-height: 1.2;
+}
+.tiebreaker-card__status {
+  margin-top: 20px !important;
+  color: #d7e6ff;
+  font-size: clamp(18px, 1.8vw, 28px);
+}
+
+/* Show answers exactly as typed (the overlay uppercases everything else). */
+.ruling-card__given,
+.all-answer-board__answer {
+  text-transform: none;
 }

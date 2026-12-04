@@ -2,13 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0, shrink-to-fit=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, shrink-to-fit=no">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <title>Host — new or join room</title>
   <link rel="stylesheet" type="text/css" href="/css/style.css">
   <link rel="stylesheet" href="/css/simple_modal.css">
 </head>
-<body>
+<body class="theme-page">
   <main class="host-mode-select">
     <header class="host-mode-select__header">
       <p class="host-mode-select__eyebrow">Create a game</p>
@@ -33,12 +33,11 @@
       </button>
     </div>
     <div class="host-mode-select__existing">
-      <button type="button" id="host_join_room_btn" class="player_join_button fancy_button bg-gradient1">Join with room code</button>
+      <button type="button" id="host_join_room_btn" class="player_join_button fancy_button fancy_button--secondary">Join with room code</button>
     </div>
   </main>
   <script src="/javascript/libraries/jquery-3.7.1.min.js"></script>
   <script src="/javascript/libraries/simple_modal.js"></script>
-  <script src="/javascript/libraries/gradients.js"></script>
   <script src="/javascript/pages/game_host_lobby.js"></script>
 </body>
 </html>

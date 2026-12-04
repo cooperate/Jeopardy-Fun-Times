@@ -138,6 +138,14 @@ $(document).ready(function() {
 	var gameMode = 'standard';
 	var hostModeConfig = {};
 	var disputeEnabled = false;
+	/* 'vote' = the other players decide, 'ai' = OpenAI review (only when the server has a key). */
+	var disputeMode = 'vote';
+	var hostAiJudgeAvailable = false;
+	var everyoneAnswersEnabled = false;
+	var allAnswerTotal = 20;
+	var lastGameStats = null;
+	var hostTiebreakerDone = null;
+	var hostTiebreakerPlayers = [];
 	var hostAwaitingDispute = false;
 	var latestHostPlayers = [];
 	var hostRosterLocked = false;
@@ -307,7 +315,9 @@ $(document).ready(function() {
 		if (!hostCanSpeak()) {
 			flushHostSpeech();
 			if (needsCallback && typeof callback === 'function') {
-				setTimeout(callback, 0);
+				/* Muted: leave the text up long enough to read instead of moving on instantly. */
+				var words = String(message == null ? '' : message).split(/\s+/).filter(Boolean).length;
+				setTimeout(callback, Math.min(8000, Math.max(1500, words * 300)));
 			}
 			return;
 		}
@@ -480,33 +490,20 @@ $(document).ready(function() {
 
 	socket.on('host room error', function (payload) {
 		var msg = payload && payload.message ? payload.message : 'This room is not available.';
-		if (typeof SimpleModal !== 'undefined' && SimpleModal.alert) {
-			SimpleModal.alert({ title: 'Host', text: msg, type: 'error' }).then(function () {
-				window.location.replace('/game');
-			});
-		} else {
-			window.alert(msg);
+		SimpleModal.alert({ title: 'Host', text: msg, type: 'error' }).then(function () {
 			window.location.replace('/game');
-		}
+		});
 	});
 
 	socket.on('host room code', function (payload) {
 		var code = typeof payload === 'string' ? payload : payload && payload.code;
 		if (code) {
 			$('#host_room_code_value').text(code);
-			var joinUrl =
-				window.location.origin +
-				'/player?room=' +
-				encodeURIComponent(String(code));
 			$('#host_join_url_text').text(
 				window.location.host + '/player?room=' + String(code)
 			);
 			$('#host_join_qr')
-				.attr(
-					'src',
-					'https://api.qrserver.com/v1/create-qr-code/?size=640x640&margin=8&data=' +
-						encodeURIComponent(joinUrl)
-				)
+				.attr('src', '/game/' + encodeURIComponent(String(code)) + '/join-qr.svg')
 				.prop('hidden', false);
 			if ($(document.body).hasClass('host-board-active')) {
 				updateHostRoundTimerDisplay();
@@ -582,29 +579,169 @@ $(document).ready(function() {
 			return;
 		}
 		btn.attr('aria-pressed', disputeEnabled ? 'true' : 'false');
-		btn.text(disputeEnabled ? 'Dispute: On' : 'Dispute: Off');
+		var label = !disputeEnabled
+			? 'Disputes: Off'
+			: disputeMode === 'ai'
+				? 'Disputes: AI judge'
+				: 'Disputes: Players vote';
+		btn.text(label);
 		btn.attr(
 			'title',
-			disputeEnabled
-				? 'Dispute is on — contestants can challenge an incorrect ruling for AI review'
-				: 'Dispute is off — click to let contestants challenge incorrect rulings'
+			!disputeEnabled
+				? 'Disputes are off — click to let contestants challenge an incorrect ruling'
+				: disputeMode === 'ai'
+					? 'An AI judge reviews challenged rulings — click to turn disputes off'
+					: 'The other players vote on challenged rulings — click to ' +
+						(hostAiJudgeAvailable ? 'switch to the AI judge' : 'turn disputes off')
 		);
 	}
 
-	function showHostDisputeReview(playerName, answer) {
+	function updateHostEveryoneToggleUi() {
+		var btn = $('#host_everyone_toggle');
+		if (!btn.length) {
+			return;
+		}
+		btn.prop('hidden', gameMode !== 'open');
+		btn.attr('aria-pressed', everyoneAnswersEnabled ? 'true' : 'false');
+		btn.text(everyoneAnswersEnabled ? 'Everyone answers: On' : 'Everyone answers: Off');
+		btn.attr(
+			'title',
+			everyoneAnswersEnabled
+				? 'Every player types a response to every clue; the fastest correct answer earns a bonus'
+				: 'Classic buzzing: only the first player to buzz answers'
+		);
+	}
+
+	function hostEscape(value) {
+		return $('<div>').text(value == null ? '' : String(value)).html();
+	}
+
+	/** What was typed next to the official answer, so the room can see why it was ruled that way. */
+	function showRulingCard(opts) {
+		var given = opts.given ? String(opts.given) : '';
+		var verdict = opts.verdict || (opts.correct ? '✓ Correct' : '✗ Incorrect');
+		var html =
+			'<div class="ruling-card ruling-card--' + (opts.correct ? 'correct' : 'incorrect') + '">' +
+			'<p class="ruling-card__who">' + hostEscape(opts.playerName) + (given ? ' answered' : '') + '</p>' +
+			(given
+				? '<p class="ruling-card__given">' + hostEscape(given) + '</p>'
+				: '<p class="ruling-card__given ruling-card__given--none">No answer</p>') +
+			'<p class="ruling-card__verdict">' + hostEscape(verdict) + '</p>' +
+			(opts.official
+				? '<p class="ruling-card__official"><span>Correct response</span>' + hostEscape(opts.official) + '</p>'
+				: '') +
+			(opts.note ? '<p class="ruling-card__note">' + hostEscape(opts.note) + '</p>' : '') +
+			'</div>';
+		$('#message_overlay').stop(true, true).html(html).fadeIn('slow');
+	}
+
+	function voteNote(votes) {
+		if (!votes) {
+			return '';
+		}
+		return 'Players voted ' + votes.accept + '–' + votes.reject + ' to ' + (votes.accept > votes.reject ? 'accept' : 'reject') + '.';
+	}
+
+	function formatSeconds(ms) {
+		return (Math.max(0, Number(ms) || 0) / 1000).toFixed(1) + 's';
+	}
+
+	/** Everyone-answers / tiebreaker results: every response next to the official one. */
+	function showAllAnswerResults(data) {
+		var rows = (data.results || []).slice().sort(function (a, b) {
+			var rank = function (r) { return r.correct ? 0 : r.answered ? 1 : 2; };
+			if (rank(a) !== rank(b)) {
+				return rank(a) - rank(b);
+			}
+			return (a.elapsedMs || 0) - (b.elapsedMs || 0);
+		});
+		var body = rows
+			.map(function (r) {
+				var cls = r.correct ? 'is-correct' : r.answered ? 'is-wrong' : 'is-blank';
+				var result = r.correct
+					? (r.fastest ? '⚡ Fastest · ' : '') + formatSeconds(r.elapsedMs)
+					: r.answered
+						? '✗'
+						: '—';
+				return (
+					'<tr class="' + cls + '">' +
+					'<th scope="row">' + hostEscape(r.playerName) + '</th>' +
+					'<td class="all-answer-board__answer">' + (r.answered ? hostEscape(r.answer) : '<span class="muted">no answer</span>') + '</td>' +
+					'<td>' + hostEscape(result) + '</td>' +
+					(data.kind === 'clue' ? '<td class="all-answer-board__delta">' + (r.delta ? '+$' + r.delta : '') + '</td>' : '') +
+					'</tr>'
+				);
+			})
+			.join('');
+		var html =
+			'<div class="all-answer-board">' +
+			'<p class="all-answer-board__title">' + (data.kind === 'tiebreaker' ? 'Tiebreaker' : 'Everyone answered') + '</p>' +
+			'<p class="all-answer-board__official"><span>Correct response</span>' + hostEscape(data.actualAnswer) + '</p>' +
+			'<table>' + body + '</table>' +
+			'</div>';
+		$('#message_overlay').stop(true, true).html(html).fadeIn('slow');
+	}
+
+	function showGameStatsBoard(stats) {
+		var body = (stats || [])
+			.map(function (s) {
+				return (
+					'<tr>' +
+					'<th scope="row">' + hostEscape(s.name) + '</th>' +
+					'<td>$' + hostEscape(s.score) + '</td>' +
+					'<td>' + s.correct + ' / ' + s.wrong + (s.accuracy != null ? ' <span class="muted">(' + s.accuracy + '%)</span>' : '') + '</td>' +
+					'<td>' + (s.avgBuzzMs != null ? formatSeconds(s.avgBuzzMs) : '—') + '</td>' +
+					'<td>$' + hostEscape(s.coryat) + '</td>' +
+					'<td>' + (s.bestCategory ? hostEscape(s.bestCategory) : '—') + '</td>' +
+					'<td>' + (s.knewIt || 0) + '</td>' +
+					'</tr>'
+				);
+			})
+			.join('');
+		var html =
+			'<div class="game-stats-board">' +
+			'<p class="game-stats-board__title">Game stats</p>' +
+			'<table>' +
+			'<thead><tr><th scope="col">Player</th><th scope="col">Final</th><th scope="col">Right / wrong</th>' +
+			'<th scope="col">Avg buzz</th><th scope="col" title="Score without Daily Double or Final Jeopardy wagers">No-wager score</th>' +
+			'<th scope="col">Best category</th><th scope="col">“I knew it”</th></tr></thead>' +
+			'<tbody>' + body + '</tbody></table></div>';
+		$('#message_overlay').stop(true, true).html(html).fadeIn('slow');
+	}
+
+	/** After the winner: stats board, then the all-time high scores. */
+	function scheduleEndScreens(delayMs) {
+		setTimeout(function () {
+			if (lastGameStats && lastGameStats.length) {
+				showGameStatsBoard(lastGameStats);
+				setTimeout(function () {
+					socket.emit('fetch high scores');
+				}, 15000);
+			} else {
+				socket.emit('fetch high scores');
+			}
+		}, delayMs);
+	}
+
+	function showHostDisputeReview(playerName, answer, data) {
 		var wrap = $('#host_dispute_review');
 		if (!wrap.length) {
 			return;
 		}
 		var text =
-			(playerName || 'Contestant') +
-			' answer ' +
-			(answer || '') +
-			' is in dispute, waiting for review team to process...';
+			data && data.mode === 'vote'
+				? (playerName || 'Contestant') +
+					' disputed: "' +
+					(answer || '') +
+					'". The other players are voting on their phones…'
+				: (playerName || 'Contestant') +
+					' answer ' +
+					(answer || '') +
+					' is in dispute, waiting for review team to process...';
 		$('#host_dispute_review_text').text(text);
 		wrap.removeClass('host-dispute-review--hidden').attr('aria-hidden', 'false');
 		setHostGameState('dispute', 'IN DISPUTE', text);
-		postScreenMessage(text, false, 0);
+		postScreenMessage(hostEscape(text), false, 0);
 	}
 
 	function hideHostDisputeReview() {
@@ -646,7 +783,15 @@ $(document).ready(function() {
 					score.actualAnswer +
 					'.';
 			}
-			postScreenMessage(msgRsp, false, 0);
+			showRulingCard({
+				playerName: score.playerName,
+				given: score.answer,
+				correct: false,
+				official: score.actualAnswer,
+				note: [voteNote(score.votes), score.dailyDouble ? 'Wagered $' + score.dailyDoubleBet : '']
+					.filter(Boolean)
+					.join(' '),
+			});
 			var question_read = false;
 			messageToVoice(msgRsp, true, function () {
 				question_read = true;
@@ -690,11 +835,12 @@ $(document).ready(function() {
 				msgFunction();
 			}
 		}, 8000);
-		postScreenMessage(
-			score.playerName + ' was incorrect. Questions still open.',
-			false,
-			0
-		);
+		showRulingCard({
+			playerName: score.playerName,
+			given: score.answer,
+			correct: false,
+			note: [voteNote(score.votes), 'Clue still open — others may buzz in.'].filter(Boolean).join(' '),
+		});
 	}
 
 	function announceHostCorrectAfterDispute(score) {
@@ -723,7 +869,14 @@ $(document).ready(function() {
 			hideQuestionField();
 		});
 		endCountdown(score.questionId);
-		postScreenMessage(msgRsp, false, 0);
+		showRulingCard({
+			playerName: score.playerName,
+			given: score.answer,
+			correct: true,
+			verdict: '✓ Correct on review',
+			official: score.actualAnswer,
+			note: voteNote(score.votes),
+		});
 		setTimeout(function () {
 			if (msgRead == false) {
 				staticMessageOff();
@@ -752,16 +905,223 @@ $(document).ready(function() {
 		hideHostAiJudging();
 	});
 
+	/* ---------- Everyone answers (Open mode) and tiebreakers ---------- */
+
+	socket.on('all answer open', function (data) {
+		if (!data) {
+			return;
+		}
+		allAnswerTotal = Math.max(1, Number(data.seconds) || 20);
+		draw(1);
+		var needed = (data.participants || []).length;
+		if (data.kind === 'tiebreaker') {
+			setHostGameState('answering', 'TIEBREAKER', '0 of ' + needed + ' answered');
+			$('#message_overlay .tiebreaker-card__status').text('Type your answers now!');
+			playSound(questionTheme);
+			return;
+		}
+		setHostGameState('answering', 'EVERYONE ANSWERS', '0 of ' + needed + ' answered');
+	});
+
+	socket.on('all answer interval', function (data) {
+		if (!data) {
+			return;
+		}
+		draw(Math.max(0, data.remaining) / Math.max(1, data.total || allAnswerTotal));
+	});
+
+	socket.on('all answer progress', function (data) {
+		if (!data) {
+			return;
+		}
+		setHostGameState(
+			'answering',
+			$('#host_game_state').text() || 'EVERYONE ANSWERS',
+			data.received + ' of ' + data.needed + ' answered'
+		);
+	});
+
+	socket.on('all answer judging', function () {
+		setHostGameState('judging', 'JUDGING', 'Checking every response');
+	});
+
+	socket.on('all answer results', function (data) {
+		if (!data) {
+			return;
+		}
+		stopSound(questionTheme);
+		flushHostSpeech();
+		(data.results || []).forEach(function (r) {
+			if (data.kind === 'clue') {
+				updateScore(r.playerName, r.score);
+			}
+		});
+		showAllAnswerResults(data);
+		var fastest = data.fastestPlayerName;
+		var correctCount = (data.results || []).filter(function (r) { return r.correct; }).length;
+
+		if (data.kind === 'tiebreaker') {
+			var line;
+			var next;
+			if (fastest) {
+				line = fastest + ' wins the tiebreaker! The response was ' + data.actualAnswer + '.';
+				next = function () { finishHostTiebreaker(fastest); };
+			} else if ((data.attempt || 1) < (data.maxAttempts || 3)) {
+				playSound(gameSoundWrong);
+				line = 'Nobody got that one. The response was ' + data.actualAnswer + ". Let's try another.";
+				next = function () {
+					socket.emit('tiebreaker start', { players: hostTiebreakerPlayers });
+				};
+			} else {
+				line = 'Nobody got that one either, so we have co-champions.';
+				next = function () { finishHostTiebreaker(null); };
+			}
+			runAfterVoice(line, next, 20000, 3500);
+			return;
+		}
+
+		setHostGameState(
+			fastest ? 'correct' : 'incorrect',
+			fastest ? 'CORRECT' : 'NOBODY GOT IT',
+			correctCount + ' of ' + (data.results || []).length + ' correct'
+		);
+		if (!fastest) {
+			playSound(gameSoundWrong);
+		}
+		var line2 = fastest
+			? (correctCount > 1 ? correctCount + ' players got it, and ' + fastest + ' was fastest. ' : fastest + ' got it. ') +
+				'The response was ' + data.actualAnswer + '.'
+			: 'Nobody got it. The response we were looking for was ' + data.actualAnswer + '.';
+		runAfterVoice(
+			line2,
+			function () {
+				staticMessageOff();
+				hideQuestionField();
+				questionIsLive = false;
+				socket.emit(fastest ? 'all messages done score update correct' : 'all messages done score update');
+			},
+			15000,
+			3500
+		);
+	});
+
+	/** Speak a line, then continue once — with a fallback if speech never calls back. */
+	function runAfterVoice(line, next, fallbackMs, minMs) {
+		var done = false;
+		var startedAt = Date.now();
+		function go() {
+			if (done) {
+				return;
+			}
+			done = true;
+			var wait = Math.max(0, (minMs || 0) - (Date.now() - startedAt));
+			setTimeout(next, wait);
+		}
+		messageToVoice(line, true, go);
+		setTimeout(go, fallbackMs || 12000);
+	}
+
+	function startHostTiebreaker(names, done) {
+		hostTiebreakerDone = done;
+		hostTiebreakerPlayers = names.slice();
+		var who = formatWinnerNames(names.map(function (n) { return { playerName: n }; }));
+		setHostGameState('tiebreaker', 'TIEBREAKER', who);
+		$('#message_overlay')
+			.stop(true, true)
+			.html(
+				'<div class="tiebreaker-card"><p class="tiebreaker-card__eyebrow">It\'s a tie!</p>' +
+				'<p class="tiebreaker-card__players">' + hostEscape(who) + '</p>' +
+				'<p class="tiebreaker-card__status">Sudden-death tiebreaker coming up…</p></div>'
+			)
+			.fadeIn('slow');
+		runAfterVoice(
+			'We have a tie between ' + who + "! We'll settle it with a tiebreaker clue. Fastest correct response wins.",
+			function () {
+				socket.emit('tiebreaker start', { players: hostTiebreakerPlayers });
+			},
+			15000
+		);
+	}
+
+	function finishHostTiebreaker(winnerName) {
+		var done = hostTiebreakerDone;
+		hostTiebreakerDone = null;
+		if (typeof done === 'function') {
+			done(winnerName);
+		}
+	}
+
+	socket.on('tiebreaker clue', function (data) {
+		if (!data) {
+			return;
+		}
+		flushHostSpeech();
+		$('#message_overlay')
+			.stop(true, true)
+			.html(
+				'<div class="tiebreaker-card"><p class="tiebreaker-card__eyebrow">Tiebreaker' +
+				(data.attempt > 1 ? ' · clue ' + data.attempt : '') + '</p>' +
+				'<p class="tiebreaker-card__category">' + hostEscape(data.category) + '</p>' +
+				'<p class="tiebreaker-card__clue">' + data.question + '</p>' +
+				'<p class="tiebreaker-card__status">Listen…</p></div>'
+			)
+			.fadeIn('fast');
+		var sent = false;
+		function readDone() {
+			if (sent) {
+				return;
+			}
+			sent = true;
+			socket.emit('tiebreaker read done');
+		}
+		messageToVoice('The category is ' + data.category + '. ' + $('<div>').html(data.question).text(), true, readDone);
+		setTimeout(readDone, 25000);
+	});
+
+	socket.on('tiebreaker unavailable', function () {
+		finishHostTiebreaker(null);
+	});
+
+	socket.on('game stats', function (stats) {
+		lastGameStats = Array.isArray(stats) ? stats : null;
+	});
+
 	socket.on('dispute enabled updated', function (data) {
 		disputeEnabled = !!(data && data.enabled);
+		if (data && data.mode) {
+			disputeMode = data.mode;
+		}
+		if (data && typeof data.aiAvailable === 'boolean') {
+			hostAiJudgeAvailable = data.aiAvailable;
+		}
 		updateHostDisputeToggleUi();
+	});
+
+	socket.on('everyone answers updated', function (data) {
+		everyoneAnswersEnabled = !!(data && data.enabled);
+		updateHostEveryoneToggleUi();
 	});
 
 	socket.on('answer dispute started', function (data) {
 		hostAwaitingDispute = false;
 		flushHostSpeech();
 		hideHostAiJudging();
-		showHostDisputeReview(data && data.playerName, data && data.answer);
+		showHostDisputeReview(data && data.playerName, data && data.answer, data);
+		if (data && data.mode === 'vote') {
+			messageToVoice(
+				(data.playerName || 'A contestant') + ' disputed the ruling. Players, vote on your phones.',
+				false
+			);
+		}
+	});
+
+	socket.on('dispute vote progress', function (data) {
+		if (!data) {
+			return;
+		}
+		$('#host_dispute_review_text').text(
+			'The other players are voting… ' + data.received + ' of ' + data.needed + ' votes in'
+		);
 	});
 
 	socket.on('dispute window closed', function (data) {
@@ -1218,8 +1578,18 @@ $(document).ready(function() {
 		$('#host_start_setup_btn').prop('hidden', !canStartManual);
 		if (typeof snapshot.disputeEnabled === 'boolean') {
 			disputeEnabled = snapshot.disputeEnabled;
-			updateHostDisputeToggleUi();
 		}
+		if (snapshot.disputeMode) {
+			disputeMode = snapshot.disputeMode;
+		}
+		if (typeof snapshot.aiAvailable === 'boolean') {
+			hostAiJudgeAvailable = snapshot.aiAvailable;
+		}
+		updateHostDisputeToggleUi();
+		if (typeof snapshot.everyoneAnswers === 'boolean') {
+			everyoneAnswersEnabled = snapshot.everyoneAnswers;
+		}
+		updateHostEveryoneToggleUi();
 	}
 
 	function applyHostSnapshot(snapshot) {
@@ -1428,10 +1798,19 @@ $(document).ready(function() {
 
 	$('#host_player_roster_names').on('click', '.host-roster-player__remove', function () {
 		var name = String($(this).attr('data-player-name') || '');
-		if (!name || !window.confirm('Remove ' + name + ' from this room?')) {
+		if (!name) {
 			return;
 		}
-		socket.emit('host remove contestant', name);
+		SimpleModal.confirm({
+			title: 'Remove player?',
+			text: 'Remove ' + name + ' from this room?',
+			confirmText: 'Remove',
+			cancelText: 'Keep',
+		}).then(function (ok) {
+			if (ok) {
+				socket.emit('host remove contestant', name);
+			}
+		});
 	});
 
 	//populate game board
@@ -1501,7 +1880,6 @@ $(document).ready(function() {
 		   		{
 		   			$('#master_container').css('display', 'block');
 		   			getSoundAndFadeAudio(jeopardyIntroMusic);
-		   			clearInterval(gradientTimer);
 		   			$('#airdate_text').text(data.airdate);
 		   			setTimeout(function(){
 		   				$('#game_intro').slideUp("slow", function(){
@@ -2129,6 +2507,9 @@ $(document).ready(function() {
 			$('.player_display .secure_player_container').empty();
 			$('.player_display').addClass('player-reveal-hidden');
 
+			var tiebreakerSettled = false;
+			var tiebreakWinnerName = null;
+
 			function buildStandings() {
 				var standings = [];
 				var i;
@@ -2143,7 +2524,13 @@ $(document).ready(function() {
 					});
 				}
 				standings.sort(function (a, b) {
-					return b.score - a.score;
+					if (b.score !== a.score) {
+						return b.score - a.score;
+					}
+					if (a.name === tiebreakWinnerName) {
+						return -1;
+					}
+					return b.name === tiebreakWinnerName ? 1 : 0;
 				});
 				return standings;
 			}
@@ -2164,15 +2551,29 @@ $(document).ready(function() {
 			}
 
 			function announceWinnerAndScores() {
+				if (winners && winners.length > 1 && !tiebreakerSettled) {
+					startHostTiebreaker(
+						winners.map(function (w) { return w.playerName; }),
+						function (winnerName) {
+							tiebreakerSettled = true;
+							if (winnerName) {
+								tiebreakWinnerName = winnerName;
+								winners = winners.filter(function (w) {
+									return w.playerName === winnerName;
+								});
+							}
+							announceWinnerAndScores();
+						}
+					);
+					return;
+				}
 				var standings = buildStandings();
 				var standingsList = buildFinalStandingsListHtml(standings);
 				if (!winners || !winners.length) {
 					$('#message_overlay')
 						.html('<div><h2>FINAL RESULTS</h2>' + standingsList + '</div>')
 						.fadeIn('slow');
-					setTimeout(function () {
-						socket.emit('fetch high scores');
-					}, 5000);
+					scheduleEndScreens(5000);
 					return;
 				}
 
@@ -2182,7 +2583,12 @@ $(document).ready(function() {
 				var headline = isTie
 					? 'It\'s a tie!'
 					: 'You win ' + winners[0].playerName + '!';
-				var voiceLine = isTie
+				var voiceLine = tiebreakWinnerName
+					? tiebreakWinnerName +
+					  ' wins the tiebreaker and is today\'s champion with ' +
+					  winningScore +
+					  ', congratulations!  See you next time.'
+					: isTie
 					? 'We have a tie between ' +
 					  winnerNames +
 					  ' with ' +
@@ -2218,9 +2624,7 @@ $(document).ready(function() {
 					isTie: isTie,
 					standings: standings,
 				});
-				setTimeout(function () {
-					socket.emit('fetch high scores');
-				}, 10000);
+				scheduleEndScreens(10000);
 			}
 
 			if (necessaryAnswer && questionList['FJ_0_0']) {
@@ -2254,6 +2658,8 @@ $(document).ready(function() {
 
     socket.on('new game', function(){
     	skipGameDataAfterHostRestore = false;
+    	lastGameStats = null;
+    	hostTiebreakerDone = null;
     	playerFJCounter = 0;
     	countScores = 0;
     	finalJeopardyThemeEnded = false;
@@ -2400,7 +2806,11 @@ $(document).ready(function() {
 	 		setHostGameState(
 	 			'answering',
 	 			'ANSWERING',
-	 			(pressed.memberName || pressed.playerName) + ' buzzed in'
+	 			(pressed.memberName || pressed.playerName) +
+	 				' buzzed in' +
+	 				(pressed.marginMs != null && pressed.marginMs >= 0
+	 					? ' · first by ' + formatSeconds(pressed.marginMs)
+	 					: '')
 	 		);
 	 		socket.emit('buzzer pressed confirmed', pressed);
 		 	console.log('buzzer pressed');
@@ -2448,7 +2858,12 @@ $(document).ready(function() {
 				hideQuestionField();
 			});
 			endCountdown(score.questionId);
-			postScreenMessage(msgRsp, false, 0);
+			showRulingCard({
+				playerName: score.playerName,
+				given: score.answer,
+				correct: true,
+				official: score.actualAnswer,
+			});
 			setTimeout(function(){
 				if (msgRead == false){
 					openQuestionsSwitch = false;
@@ -2467,7 +2882,15 @@ $(document).ready(function() {
 	 		hostAwaitingDispute = true;
 	 		var disputeMessage =
 	 			score.playerName + ' said ' + score.answer + ' and was incorrect.';
-	 		postScreenMessage(disputeMessage, false, 0);
+	 		showRulingCard({
+	 			playerName: score.playerName,
+	 			given: score.answer,
+	 			correct: false,
+	 			note:
+	 				disputeMode === 'ai'
+	 					? 'They can dispute this ruling for AI review.'
+	 					: 'They can dispute this ruling — the other players would vote.',
+	 		});
 	 		var disputeWindowEnded = false;
 	 		var disputeSpeechUsable = hostCanSpeak();
 	 		function endDisputeWindow() {
@@ -2518,7 +2941,13 @@ $(document).ready(function() {
 	 		}
 	 		
 
-			postScreenMessage(msgRsp, false, 0);
+			showRulingCard({
+				playerName: score.playerName,
+				given: score.answer,
+				correct: !!score.correct,
+				official: score.actualAnswer,
+				note: score.dailyDouble ? 'Daily Double · wagered $' + score.dailyDoubleBet : '',
+			});
 			var question_read = false;
 			messageToVoice(msgRsp, true, function(){
 				question_read = true;
@@ -2587,7 +3016,12 @@ $(document).ready(function() {
 				}
 			}, 10000);
 
-	 		postScreenMessage(message, false, 0);
+	 		showRulingCard({
+	 			playerName: score.playerName,
+	 			given: score.answer,
+	 			correct: false,
+	 			note: 'Clue still open — others may buzz in.',
+	 		});
 	 	}
 	 	
 	 });
@@ -3163,21 +3597,30 @@ $(document).ready(function() {
 	updateHostSoundToggleUi();
 
 	$('#host_new_game_btn').on('click', function () {
-		if (
-			!window.confirm(
-				'Start a new game? This resets scores and loads a fresh board for the host and all player phones in this room.'
-			)
-		) {
-			return;
-		}
-		socket.emit('host request new game');
+		SimpleModal.confirm({
+			title: 'Start a new game?',
+			text: 'This resets scores and loads a fresh board for the host and all player phones in this room.',
+			confirmText: 'New game',
+			cancelText: 'Cancel',
+		}).then(function (ok) {
+			if (ok) {
+				socket.emit('host request new game');
+			}
+		});
 	});
 
 	socket.on('player new game requested', function (data) {
 		var requester = data && data.playerName ? data.playerName : 'A player';
-		if (window.confirm(requester + ' requested another game. Start a fresh board now?')) {
-			socket.emit('host request new game');
-		}
+		SimpleModal.confirm({
+			title: 'New game requested',
+			text: requester + ' requested another game. Start a fresh board now?',
+			confirmText: 'Start new game',
+			cancelText: 'Not now',
+		}).then(function (ok) {
+			if (ok) {
+				socket.emit('host request new game');
+			}
+		});
 	});
 
 	$('#host_start_setup_btn').on('click', function () {
@@ -3186,11 +3629,27 @@ $(document).ready(function() {
 	});
 
 	$('#host_dispute_toggle').on('click', function () {
-		disputeEnabled = !disputeEnabled;
+		/* Off → players vote → AI judge (if available) → off */
+		if (!disputeEnabled) {
+			disputeEnabled = true;
+			disputeMode = 'vote';
+		} else if (disputeMode === 'vote' && hostAiJudgeAvailable) {
+			disputeMode = 'ai';
+		} else {
+			disputeEnabled = false;
+			disputeMode = 'vote';
+		}
 		updateHostDisputeToggleUi();
-		socket.emit('set dispute enabled', { enabled: disputeEnabled });
+		socket.emit('set dispute enabled', { enabled: disputeEnabled, mode: disputeMode });
 	});
 	updateHostDisputeToggleUi();
+
+	$('#host_everyone_toggle').on('click', function () {
+		everyoneAnswersEnabled = !everyoneAnswersEnabled;
+		updateHostEveryoneToggleUi();
+		socket.emit('set everyone answers', { enabled: everyoneAnswersEnabled });
+	});
+	updateHostEveryoneToggleUi();
 
     //loop the theme if it ends
     jeopardyIntroMusic.addEventListener('ended', function() {
@@ -3243,7 +3702,14 @@ $(document).ready(function() {
 			}
 	 		
 
-			postScreenMessage(msgRsp, false, 0);
+			showRulingCard({
+				playerName: timesUp.playerName,
+				given: '',
+				correct: false,
+				verdict: "✗ Time's up",
+				official: timesUp.actualAnswer,
+				note: timesUp.dailyDouble ? 'Daily Double · wagered $' + timesUp.dailyDoubleWager : '',
+			});
 			var msgRead = false;
 			messageToVoice(msgRsp, true, function(){
 				openQuestionsSwitch = false;

@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, shrink-to-fit=no">
@@ -8,6 +8,7 @@
     <title>Jeopardy!</title>
     <link rel="stylesheet" type="text/css" href="/css/style.css" >
     <link rel="stylesheet" type="text/css" href="/css/game_intro.css" >
+    <link rel="stylesheet" type="text/css" href="/css/simple_modal.css" >
   </head>
   <body>
    <button type="button" id="host_sound_toggle" class="host-sound-toggle" aria-live="polite" title="Sound: click to enable (browsers block audio until you interact)">🔇</button>
@@ -22,7 +23,8 @@
    </div>
    <button type="button" id="host_new_game_btn" class="host-new-game-btn" title="Reset scores and start a fresh game for everyone">New game</button>
    <div id="host_mode_badge" class="host-mode-badge">STANDARD JEOPARDY</div>
-   <button type="button" id="host_dispute_toggle" class="host-dispute-toggle" aria-pressed="false" title="When on, contestants can dispute an incorrect ruling for an AI review">Dispute: Off</button>
+   <button type="button" id="host_dispute_toggle" class="host-dispute-toggle" aria-pressed="false" title="When on, contestants can dispute an incorrect ruling">Disputes: Off</button>
+   <button type="button" id="host_everyone_toggle" class="host-dispute-toggle host-everyone-toggle" aria-pressed="false" hidden>Everyone answers: Off</button>
    <button type="button" id="host_start_setup_btn" class="host-start-setup-btn" hidden>Start with these players</button>
    <div id="host_player_roster" class="host-player-roster" aria-live="polite" aria-label="Players who have joined this room">
      <span class="host-player-roster__label">Joined</span>
@@ -74,7 +76,7 @@
         </div>
       </div>
       <div id="message_overlay">
-        <img src="/game-media/images/jeopardy-logo.png" id="message_overlay_logo">
+        <img src="/game-media/images/jeopardy-logo.png" id="message_overlay_logo" alt="Jeopardy!">
       </div>
       <div>
       <h2 id='player_timer_text'></h2>
@@ -113,7 +115,7 @@
     <script src="/socket.io/socket.io.js"></script>
     <script src="/javascript/libraries/jquery-3.7.1.min.js"></script>
     <script src="/javascript/libraries/jquery-ui.min.js"></script>
-    <script src="/javascript/libraries/gradients.js"></script>
+    <script src="/javascript/libraries/simple_modal.js"></script>
     <script src="/javascript/libraries/easing.js"></script>
     <script src="/javascript/libraries/cycle_all.js"></script>
     <script src="/javascript/board_category_headers.js"></script>
