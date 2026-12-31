@@ -906,6 +906,16 @@ gameSpc.on('connection', function (socket) {
 		emitPlayers(r.code, 'everyone answers updated', { enabled: r.everyoneAnswers });
 	});
 
+	socket.on('set rotate picks', function (payload) {
+		var r = getRoomFromSocket(socket);
+		if (!r) {
+			return;
+		}
+		r.rotatePicks = !!(payload && payload.enabled === true);
+		emitGame(r.code, 'rotate picks updated', { enabled: r.rotatePicks });
+		emitPlayers(r.code, 'rotate picks updated', { enabled: r.rotatePicks });
+	});
+
 	/* Tied for first after Final Jeopardy: sudden-death clue for the tied players. */
 	socket.on('tiebreaker start', function (data) {
 		var r = getRoomFromSocket(socket);
@@ -1571,10 +1581,12 @@ playerSpc.on('connection', function (socket) {
 			return;
 		}
 		console.log('PLAYER LOGIN: ' + memberName + ' AS ' + contestantName);
-		socket.username = contestantName;
-		socket.contestantName = contestantName;
-		socket.memberName = memberName;
-		socket.clientId = clientId;
+		function bindSocketIdentity() {
+			socket.username = contestantName;
+			socket.contestantName = contestantName;
+			socket.memberName = memberName;
+			socket.clientId = clientId;
+		}
 
 		if (createTeam && (!contestantName || room.players[contestantName])) {
 			contestantName = generateUniqueTeamName(room);
@@ -1590,7 +1602,13 @@ playerSpc.on('connection', function (socket) {
 			return;
 		}
 		if (existing) {
-			var isKnownDevice = Object.prototype.hasOwnProperty.call(members, clientId);
+			/* A refresh can come back with a new device id (cleared storage) or before the old
+			   socket's disconnect lands; a seat nobody else is sitting in can always be reclaimed. */
+			var isKnownDevice =
+				Object.prototype.hasOwnProperty.call(members, clientId) ||
+				!Object.keys(room.onlineClientIds).some(function (id) {
+					return room.onlineClientIds[id] === contestantName && id !== clientId;
+				});
 			if (
 				room.mode === 'team' &&
 				!isKnownDevice &&
@@ -1607,6 +1625,7 @@ playerSpc.on('connection', function (socket) {
 				});
 				return;
 			}
+			bindSocketIdentity();
 			members[clientId] = memberName;
 			room.contestantMembers[contestantName] = members;
 			room.onlineClientIds[clientId] = contestantName;
@@ -1680,6 +1699,7 @@ playerSpc.on('connection', function (socket) {
 		if (room.playerJoinOrder.indexOf(contestantName) === -1) {
 			room.playerJoinOrder.push(contestantName);
 		}
+		bindSocketIdentity();
 		room.players[contestantName] = new Player(contestantName);
 		room.contestantMembers[contestantName] = {};
 		room.contestantMembers[contestantName][clientId] = memberName;
@@ -2108,7 +2128,15 @@ playerSpc.on('connection', function (socket) {
 		var connection = playerConnectionBySocketId[socket.id];
 		if (connection) {
 			var disconnectRoom = gameRooms.get(connection.roomCode);
-			if (disconnectRoom) {
+			var clientStillConnected = Object.keys(playerConnectionBySocketId).some(function (id) {
+				var other = playerConnectionBySocketId[id];
+				return (
+					id !== socket.id &&
+					other.clientId === connection.clientId &&
+					other.roomCode === connection.roomCode
+				);
+			});
+			if (disconnectRoom && !clientStillConnected) {
 				delete disconnectRoom.onlineClientIds[connection.clientId];
 				emitGame(
 					disconnectRoom.code,

@@ -142,6 +142,7 @@ $(document).ready(function() {
 	var disputeMode = 'vote';
 	var hostAiJudgeAvailable = false;
 	var everyoneAnswersEnabled = false;
+	var rotatePicksEnabled = false;
 	var allAnswerTotal = 20;
 	var lastGameStats = null;
 	var hostTiebreakerDone = null;
@@ -594,6 +595,12 @@ $(document).ready(function() {
 					: 'The other players vote on challenged rulings — click to ' +
 						(hostAiJudgeAvailable ? 'switch to the AI judge' : 'turn disputes off')
 		);
+	}
+
+	function updateHostRotateToggleUi() {
+		var btn = $('#host_rotate_toggle');
+		btn.attr('aria-pressed', rotatePicksEnabled ? 'true' : 'false');
+		btn.text(rotatePicksEnabled ? 'Board: Rotates' : 'Board: Winner picks');
 	}
 
 	function updateHostEveryoneToggleUi() {
@@ -1097,6 +1104,11 @@ $(document).ready(function() {
 		updateHostDisputeToggleUi();
 	});
 
+	socket.on('rotate picks updated', function (data) {
+		rotatePicksEnabled = !!(data && data.enabled);
+		updateHostRotateToggleUi();
+	});
+
 	socket.on('everyone answers updated', function (data) {
 		everyoneAnswersEnabled = !!(data && data.enabled);
 		updateHostEveryoneToggleUi();
@@ -1590,6 +1602,10 @@ $(document).ready(function() {
 			everyoneAnswersEnabled = snapshot.everyoneAnswers;
 		}
 		updateHostEveryoneToggleUi();
+		if (typeof snapshot.rotatePicks === 'boolean') {
+			rotatePicksEnabled = snapshot.rotatePicks;
+		}
+		updateHostRotateToggleUi();
 	}
 
 	function applyHostSnapshot(snapshot) {
@@ -3643,6 +3659,13 @@ $(document).ready(function() {
 		socket.emit('set dispute enabled', { enabled: disputeEnabled, mode: disputeMode });
 	});
 	updateHostDisputeToggleUi();
+
+	$('#host_rotate_toggle').on('click', function () {
+		rotatePicksEnabled = !rotatePicksEnabled;
+		updateHostRotateToggleUi();
+		socket.emit('set rotate picks', { enabled: rotatePicksEnabled });
+	});
+	updateHostRotateToggleUi();
 
 	$('#host_everyone_toggle').on('click', function () {
 		everyoneAnswersEnabled = !everyoneAnswersEnabled;

@@ -138,6 +138,7 @@ $(document).ready(function() {
 		teamSelectionState = roomConfiguration.teamSelection || teamSelectionState;
 		suggestedTeamName = String(roomConfiguration.suggestedTeamName || '').trim().toUpperCase();
 		roomConfigurationLoaded = true;
+		resumeLogin();
 		$('#player_mode_label').text(roomConfiguration.label || 'JEOPARDY');
 		$('#team_name_field').prop('hidden', gameMode !== 'team');
 		renderTeamSelection();
@@ -163,10 +164,17 @@ $(document).ready(function() {
 			$('#login_team_name').val(playerName);
 		}
 		updatePlayerIdentityDisplay();
+		saveIdentity(memberName, playerName);
+		if (!$('#player_name').length) {
+			beginPlayerJoin(memberName, playerName);
+		}
 	});
 	socket.on('player login rejected', function (payload) {
 		playerName = null;
 		memberName = null;
+		clearIdentity();
+		$('#login_container').css('display', 'block');
+		$('.login').show();
 		updateJoinButtonState();
 		SimpleModal.alert({
 			title: 'Could not join',
@@ -312,6 +320,33 @@ $(document).ready(function() {
 				localStorage.setItem(TEAM_NAME_STORAGE_KEY, name);
 			}
 		} catch (e) { /* private mode / quota */ }
+	}
+
+	var IDENTITY_STORAGE_KEY = 'jeopardy.identity.' + playerRoomCode;
+
+	function saveIdentity(member, team) {
+		try {
+			localStorage.setItem(
+				IDENTITY_STORAGE_KEY,
+				JSON.stringify({ memberName: member, teamName: team || '' })
+			);
+		} catch (e) { /* private mode / quota */ }
+	}
+
+	function clearIdentity() {
+		try {
+			localStorage.removeItem(IDENTITY_STORAGE_KEY);
+		} catch (e) { /* ignore */ }
+	}
+
+	function readIdentity() {
+		try {
+			var saved = JSON.parse(localStorage.getItem(IDENTITY_STORAGE_KEY) || 'null');
+			if (saved && saved.memberName) {
+				return saved;
+			}
+		} catch (e) { /* corrupt entry */ }
+		return null;
 	}
 
 	function updateJoinButtonState() {
@@ -1690,7 +1725,11 @@ $(document).ready(function() {
 		}
 	});
 
-	socket.on('all answer locked', function () {
+	socket.on('all answer locked', function (data) {
+		/* Only the contestant who answered (or their teammate) locks; everyone else keeps typing. */
+		if (!data || data.playerName !== playerName) {
+			return;
+		}
 		lockAllAnswer();
 	});
 
@@ -2191,7 +2230,7 @@ $(document).ready(function() {
 	 		score = 0;
 	 	}
 		if (isFinalJeopardy) {
-			return Math.max(0, score);
+			return Math.max(1000, score);
 		}
 		var boardMaximum = String(curQuestionId || '').indexOf('DJ_') === 0 ? 2000 : 1000;
 		return Math.max(boardMaximum, score);
@@ -2388,27 +2427,37 @@ $(document).ready(function() {
 		});
 	}
 
-	socket.on('reconnect', function () {
-		setPlayerConnectionState('online', 'Connected');
-		if (playerName && memberName) {
-			socket.emit('login name', loginPayload(memberName, playerName));
-		}
-	});
-	if (socket.io && typeof socket.io.on === 'function') {
-		socket.io.on('reconnect', function () {
-			setPlayerConnectionState('online', 'Connected');
-			if (playerName && memberName) {
-				socket.emit('login name', loginPayload(memberName, playerName));
+	/* Log in again on every (re)connect, including a page refresh, using the saved identity.
+	   Runs once the room configuration arrives so the game mode is known. */
+	function resumeLogin() {
+		if (!playerName || !memberName) {
+			var saved = readIdentity();
+			if (!saved) {
+				return;
 			}
-		});
-		socket.io.on('reconnect_attempt', function () {
-			setPlayerConnectionState('connecting', 'Reconnecting…');
-		});
+			memberName = String(saved.memberName || '').trim().toUpperCase();
+			playerName =
+				gameMode === 'team'
+					? String(saved.teamName || '').trim().toUpperCase()
+					: memberName;
+			if (!memberName || !playerName) {
+				memberName = null;
+				playerName = null;
+				return;
+			}
+		}
+		socket.emit('login name', loginPayload(memberName, playerName));
 	}
 
 	socket.on('connect', function () {
 		setPlayerConnectionState('online', 'Connected');
 	});
+	if (socket.io && typeof socket.io.on === 'function') {
+		socket.io.on('reconnect_attempt', function () {
+			setPlayerConnectionState('connecting', 'Reconnecting…');
+		});
+	}
+
 	socket.on('disconnect', function () {
 		buzzerOpen = false;
 		setPlayerConnectionState('offline', 'Reconnecting…');

@@ -24,12 +24,16 @@ test('Daily Double wager requires a bounded whole number', function () {
 	assert.equal(validateDailyDoubleWager('10.5', 100, 'J_0_0').valid, false);
 });
 
-test('Final Jeopardy maximum never exceeds a positive score', function () {
+test('Final Jeopardy allows up to $1,000 at or under $1,000, otherwise the full score', function () {
 	assert.equal(getFinalJeopardyMax(2400), 2400);
-	assert.equal(getFinalJeopardyMax(0), 0);
-	assert.equal(getFinalJeopardyMax(-200), 0);
+	assert.equal(getFinalJeopardyMax(1000), 1000);
+	assert.equal(getFinalJeopardyMax(300), 1000);
+	assert.equal(getFinalJeopardyMax(0), 1000);
+	assert.equal(getFinalJeopardyMax(-200), 1000);
 	assert.equal(validateFinalJeopardyWager(2401, 2400).valid, false);
-	assert.equal(validateFinalJeopardyWager(0, -200).valid, true);
+	assert.equal(validateFinalJeopardyWager(1000, -200).valid, true);
+	assert.equal(validateFinalJeopardyWager(1001, -200).valid, false);
+	assert.equal(validateFinalJeopardyWager(1000, 300).valid, true);
 });
 
 test('answers must be non-empty bounded strings', function () {
